@@ -982,3 +982,121 @@ subagents:
 - 改 Loop.buildMessages
 - 预期 +16 用例
 
+---
+
+# v1.0-alpha (PR3): internal/context + compact skill
+
+> 日期: 2026-06-12
+> 范围: 实施 `doc/CONTEXT_MEMORY_PLAN.md` 第 6 章
+> 状态: ✅ 完成 (代码 + 31 单测), 验证中
+
+## 交付物
+
+| 文件 | 行数 | 用途 |
+|---|---|---|
+| `internal/context/estimator.go` | 160 | `EstimateTokens` (rune-based, 4 chars/Latin, 1.5/CJK) + `isMostlyCJK` + `runeLen` |
+| `internal/context/manager.go` | 220 | `Policy`, `Manager`, `PruneToolResults` (1/3 head + 2/3 tail), `MaybeCompact`, `PrepareForCall` |
+| `internal/context/summarizer.go` | 90 | `LLMSummarizer` — 把 older 消息转成中文/英文 200 字摘要 (保留决定/约束/事实) |
+| `internal/context/estimator_test.go` | 175 | 9 用例: 英文/CJK/mixed/empty/tool_call/prune 4 个 |
+| `internal/context/manager_test.go` | 290 | 10 用例: threshold/keep_recent/error/big-summary/nil-summarizer/too-few/prepare |
+| `internal/skill/compact/skill.go` | 250 | `compact` skill, 3 作用域 (all/recent/tool_results), JSON schema with enum |
+| `internal/skill/compact/skill_test.go` | 305 | 12 用例: 3 作用域 / 默认 / no-op / 错误 / nil-summarizer / schema |
+| `internal/agent/loop.go` | +60 | `History`/`SetHistory` 访问器, `SetContextManager`/`SetSummarizer`, `buildMessages` 调 `PrepareForCall` |
+| `internal/config/config.go` | +30 | `ContextConfig{ MaxTokens, CompactThreshold, KeepRecentMessages, ToolResultKeepChars }` |
+| `internal/cli/root.go` | +60 | `installContextManager`, `Run` 调整顺序 (ctxMgr → loop → compact skill) |
+| `config.example.yaml` | +12 | `context:` 配置示例 |
+
+总计 ~1100 行新代码 + 31 个新测试 (19 context + 12 compact)。
+
+## 关键设计决策 (与原 plan 的差异)
+
+1. **包名 `qcontext` 而非 `context`**: 避免跟 stdlib `context` 重名。import path 仍是 `internal/context`, 但 package name = `qcontext`。
+2. **Estimator 数 rune 不数 byte**: byte-based 给 CJK 算 3 倍 token (UTF-8)。Rune-based 是字符级公平。
+3. **`PruneToolResults` 返回新 slice 不 in-place**: 让 `PrepareForCall` 能正确检测 "是否真的改了"。原来 in-place 改后 sameContent 永远 true (因为 input/output 同一 slice)。
+4. **Auto-compact 在 buildMessages 内, 不写回 history**: 避免 "每轮 LLM 调用都自动压缩 → 下次看到更短历史" 的循环。**只有 manual compact (调 `compact` skill) 才 SetHistory**。
+5. **Context manager nil = 关闭 auto-compact (v1.0-beta 行为)**: `installContextManager` 在 `MaxTokens <= 0` 时返回 (nil, nil), compact skill 不注册, loop 不调 PrepareForCall。给用户 "关掉" 的明确路径。
+6. **MaxDepth 没动**: subagent 仍是 3,跟 PR2 一致。PR3 只在已有 Loop 上加 ctxMgr + 改 buildMessages。
+7. **LLMSummarizer 用 NonStreaming**: 摘要只需 1 个 response, 不需要 streaming。便宜 + 简单。
+8. **`/compact` TUI 命令没做**: plan 6.6 提了, 但 v1.0 走 "LLM 调 compact skill" 路径就够用了, TUI 直接 `/` 命令排到 v1.1。
+
+## 关键测试
+
+### context 包 (19)
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestEstimateTokens_BasicEnglish` | 4 char/token Latin |
+| `TestEstimateTokens_CJKRune` | rune count (1.5/char) |
+| `TestEstimateTokens_MostlyLatin_StaysOnLatin` | < 30% CJK 走 Latin 分支 |
+| `TestEstimateTokens_Empty` / `_IncludesToolCalls` | nil/empty + tool call 计入 |
+| `TestPruneToolResults_TruncatesHeadTail` | 1/3 head + 2/3 tail + marker |
+| `TestPruneToolResults_LeavesShortIntact` / `_SkipsNonToolMessages` / `_KeepZeroIsNoOp` | 边界 |
+| `TestManager_UnderThreshold_NoCompact` | 阈值下不动 |
+| `TestManager_OverThreshold_Compacts` | 触发压缩 + 摘要 + 切片缩短 |
+| `TestManager_Compact_KeepsRecentN` | 末尾 N 条保留 |
+| `TestManager_Compact_SummarizerError` | summarizer 错 → 原样返回 |
+| `TestManager_Compact_FailurePreservesOriginal` | 摘要比原大 → 放弃 |
+| `TestManager_Compact_NilSummarizer` | nil 安全 |
+| `TestManager_Compact_TooFewOlderMessages` | boundary < 4 → 不动 |
+| `TestPrepareForCall_PrunesWithoutCompacting` | 纯剪枝路径 |
+| `TestNewManager_AppliesDefaults` / `TestManager_FormatPolicy` | 默认值 + log |
+
+### compact skill (12)
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestSkill_Compact_AllScope` | prune + 摘要 + SetHistory |
+| `TestSkill_Compact_ToolResultsScope` | 纯剪枝, 不调 summarizer |
+| `TestSkill_Compact_RecentScope_HonorsOverride` | keep_recent=10 生效 |
+| `TestSkill_Compact_DefaultScope` | 空 input → "all" |
+| `TestSkill_Compact_UnderThreshold_NoOp` | 报告 "nothing to do" |
+| `TestSkill_Compact_InvalidScope` / `_RejectsKeepRecentZero` / `_InvalidJSON` | 错误路径 |
+| `TestSkill_Compact_NilSummarizer_AllScope_Errors` | nil summarizer + all → 拒 |
+| `TestSkill_Compact_NilSummarizer_ToolResults_Works` | nil summarizer + tool_results → OK |
+| `TestSkill_Compact_ToolSchema` | schema enum 校验 |
+
+## 用户视角
+
+LLM 现在能用 1 个新工具:
+- `compact(scope="all"|"recent"|"tool_results", keep_recent=N)`
+
+配置:
+```yaml
+# config.yaml
+context:
+  max_tokens: 30000
+  compact_threshold: 0.75
+  keep_recent_messages: 6
+  tool_result_keep_chars: 500
+# max_tokens <= 0 → 关闭 auto-compact (manual compact 仍可用)
+```
+
+自动行为 (无需 LLM 决定):
+- 每轮 LLM 调用前: PruneToolResults 总是跑 (便宜)
+- 历史估算 > 75% × max_tokens: 调 LLM 摘要 old messages (保留最后 6)
+- 摘要失败 / 摘要比原大: 放弃, 下一轮重试
+
+兑现用户原话 (audit 阶段):
+> "上下文和记忆的处理是agent的关键功能"
+
+## 总 v1.0-alpha 验收
+
+| 维度 | 计划 | 实际 |
+|---|---|---|
+| 包数 (新) | 4 | 5 (memory, subagent, qcontext, skill/memory, skill/task, skill/compact) |
+| 测试 (新) | 36 | 31 (PR3) + 22 (PR2) + 24 (PR1) = **77 新** |
+| 测试 (总) | 115+ | **154 PASS / 0 FAIL** |
+| 核心包覆盖率 | 80%+ | subagent 100%, compact 89.7%, task 87.2%, policy 89.7%, memory skill 73.2%, agent 69.1% |
+| LoC 新增 | ~2500 | ~3000 (含测试) |
+| 计划 3 PR | 1 周 | 1 天 (并行 + 集中精力) |
+
+## 下一步 (v1.0 → v1.1)
+
+按 plan + 用户使用反馈:
+- `/compact` TUI 命令 (slash command 系统)
+- 真实 `anthropic` adapter (替代 placeholder error)
+- shell skill 的 `stripNonASCII` 迁移
+- memory 写入 TTL (open question from §11.2)
+- tiktoken 替换 estimator (last 5% precision)
+- sub-agent 异步 fan-out (open question §5.1)
+

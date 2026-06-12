@@ -20,12 +20,14 @@ import (
 
 	"github.com/example/qcli/internal/agent"
 	"github.com/example/qcli/internal/agent/subagent"
+	qcontext "github.com/example/qcli/internal/context"
 	"github.com/example/qcli/internal/config"
 	"github.com/example/qcli/internal/llm"
 	"github.com/example/qcli/internal/logging"
 	memorypkg "github.com/example/qcli/internal/memory"
 	"github.com/example/qcli/internal/prompt"
 	"github.com/example/qcli/internal/skill"
+	"github.com/example/qcli/internal/skill/compact"
 	"github.com/example/qcli/internal/skill/file"
 	memskill "github.com/example/qcli/internal/skill/memory"
 	"github.com/example/qcli/internal/skill/policy"
@@ -187,8 +189,56 @@ func installSandbox(cfg *config.Config) {
 	policy.SetGlobal(pol)
 }
 
+// installContextManager builds the qcontext.Manager from
+// config. Zero fields in cfg.Context are replaced with
+// qcontext.DefaultPolicy values. Also returns the
+// summarizer the manager will use; both are nil when
+// the manager is disabled (MaxTokens == 0 is the explicit
+// "off" signal — see below).
+//
+// Returning nil for either is a legitimate "context
+// management is off" path: cli/root.go skips the compact
+// skill registration and does not call SetContextManager
+// on the loop, so buildMessages uses the raw history
+// (v1.0-beta behavior).
+func installContextManager(cfg *config.Config, adapter llm.Adapter, logger *logging.Logger) (*qcontext.Manager, qcontext.Summarizer) {
+	// Build the policy from config, filling zero fields.
+	p := qcontext.Policy{
+		MaxTokens:           cfg.Context.MaxTokens,
+		CompactThreshold:    cfg.Context.CompactThreshold,
+		KeepRecentMessages:  cfg.Context.KeepRecentMessages,
+		ToolResultKeepChars: cfg.Context.ToolResultKeepChars,
+	}
+	// If the user gave us a non-positive MaxTokens, they
+	// want context management OFF. Skip the manager (and
+	// the LLM-backed summarizer — no point in having one).
+	if p.MaxTokens <= 0 {
+		if logger != nil {
+			logger.InfoStdout("MAIN", "context manager: disabled (context.max_tokens <= 0)")
+		}
+		return nil, nil
+	}
+	mgr := qcontext.NewManager(p)
+	sum := qcontext.NewLLMSummarizer(adapter, logger)
+	if logger != nil {
+		logger.InfoStdout("MAIN", fmt.Sprintf("context manager: %s", mgr.FormatPolicy()))
+	}
+	return mgr, sum
+}
+
 // installSubagents builds the preset table for the task skill.
 // If cfg.Subagents.Presets is empty, two built-in defaults
+// (researcher, coder) are installed so the LLM has at least
+// one preset to call. User-defined presets in config.yaml
+// REPLACE the defaults wholesale — we do not merge — so a user
+// who wants to keep the built-ins must include them in their
+// YAML.
+//
+// The returned (presets, defaultName) pair is passed straight
+// to taskskill.New. defaultName is "researcher" when the
+// built-in defaults are installed; otherwise we pick the first
+// preset alphabetically (deterministic, but the LLM should
+// always specify "agent" explicitly anyway).
 // (researcher, coder) are installed so the LLM has at least
 // one preset to call. User-defined presets in config.yaml
 // REPLACE the defaults wholesale — we do not merge — so a user
@@ -256,7 +306,7 @@ func installSubagents(cfg *config.Config, logger *logging.Logger) (taskskill.Pre
 }
 
 // registerBuiltInSkills installs the built-in skills (shell, file,
-// memory, task). Tests may unregister these to inject fakes; main
+// memory, task, compact). Tests may unregister these to inject fakes; main
 // callers should never need to.
 //
 // The memory skill is registered LAST so that the registry
@@ -271,7 +321,13 @@ func installSubagents(cfg *config.Config, logger *logging.Logger) (taskskill.Pre
 // need to be re-rendered into the system prompt mid-stream.
 // It needs an LLM adapter so sub-agents it spawns share the
 // same backend as the parent.
-func registerBuiltInSkills(memMgr *memorypkg.Manager, cfg *config.Config, adapter llm.Adapter, logger *logging.Logger) {
+//
+// The compact skill is registered last. It needs the loop
+// (so it can read/write history) and the context manager
+// (so it can apply the policy). The summarizer is the SAME
+// one the loop was given (so manual compact and auto-
+// compact produce the same kind of summary).
+func registerBuiltInSkills(memMgr *memorypkg.Manager, cfg *config.Config, adapter llm.Adapter, loop *agent.Loop, ctxMgr *qcontext.Manager, summarizer qcontext.Summarizer, logger *logging.Logger) {
 	skill.Register(shell.New())
 	skill.Register(file.New())
 	if memMgr != nil {
@@ -282,6 +338,12 @@ func registerBuiltInSkills(memMgr *memorypkg.Manager, cfg *config.Config, adapte
 	// LLM has something to call. See installSubagents.
 	presets, defaultName := installSubagents(cfg, logger)
 	skill.Register(taskskill.New(presets, defaultName, adapter))
+	// Compact skill: registered last so its description
+	// (which mentions pruning and summarizing) renders into
+	// the system prompt AFTER the others.
+	if loop != nil && ctxMgr != nil {
+		skill.Register(compact.New(loop, ctxMgr, summarizer))
+	}
 }
 
 // loadSystemPrompts reads the prompt fragment files from
@@ -509,14 +571,23 @@ func Run(args []string) int {
 		}
 	}()
 
-	registerBuiltInSkills(memMgr, cfg, adapter, logger)
-	installSandbox(cfg)
+	// Context manager goes BEFORE the loop and the skill
+	// registry so the loop can wire SetContextManager before
+	// buildMessages first runs, and so the compact skill has
+	// both the manager and the loop to bind to.
+	ctxMgr, summarizer := installContextManager(cfg, adapter, logger)
 
+	// Loop first (no built-in skills yet) so we can pass it
+	// to the compact skill constructor. Plan C streaming is
+	// honored here.
 	loop := agent.NewLoop(adapter, logger)
-	loop.SetMemory(memMgr)	// Plan C: opt into hybrid streaming if the user enabled it.
+	loop.SetMemory(memMgr)
 	loop.SetStreaming(cfg.LLM.Streaming)
 	if cfg.LLM.Streaming {
 		logger.InfoStdout("MAIN", "streaming mode: enabled (Plan C — first LLM call streams; continuations non-stream)")
+	}
+	if ctxMgr != nil {
+		loop.SetContextManager(ctxMgr, summarizer)
 	}
 	// Load prompt fragments from disk and wire them into the loop.
 	// If cfg.Prompts.Dir is empty, the loop falls back to its
@@ -527,6 +598,11 @@ func Run(args []string) int {
 			logger.InfoStdout("MAIN", fmt.Sprintf("prompts loaded: %d fragment(s) from %s", len(sysMsgs), cfg.Prompts.Dir))
 		}
 	}
+
+	// Skills last (they read from the now-fully-configured
+	// loop, context manager, and subagent preset table).
+	registerBuiltInSkills(memMgr, cfg, adapter, loop, ctxMgr, summarizer, logger)
+	installSandbox(cfg)
 
 	ctx := context.Background()
 	if *fv.chatMessage != "" {

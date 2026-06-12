@@ -10,6 +10,7 @@ import (
 	"github.com/example/qcli/internal/logging"
 	memorypkg "github.com/example/qcli/internal/memory"
 	"github.com/example/qcli/internal/skill"
+	qcontext "github.com/example/qcli/internal/context"
 )
 
 // reThink matches <think>...</think> thinking blocks.
@@ -62,6 +63,23 @@ type Loop struct {
 	// recursive task-skill calls and prevents runaway
 	// delegation.
 	parentDepth int
+
+	// ctxMgr is the optional context-window manager. When
+	// non-nil, buildMessages applies PruneToolResults and
+	// MaybeCompact to the history before each LLM call. When
+	// nil, buildMessages returns the raw history (v1.0-beta
+	// and earlier behavior).
+	//
+	// The compact skill reads from and writes to l.history
+	// via History()/SetHistory(); the manager itself is
+	// stateless (the slice it operates on is the one the
+	// loop hands it).
+	ctxMgr *qcontext.Manager
+
+	// summarizer is what ctxMgr calls when auto-compaction
+	// fires. Typically LLMSummarizer; tests inject a stub.
+	// Must be non-nil if ctxMgr is non-nil.
+	summarizer qcontext.Summarizer
 }
 
 // NewLoop creates an Agent Loop.
@@ -150,6 +168,45 @@ func (l *Loop) SetMaxTurns(n int) {
 	if n > 0 {
 		l.maxTurns = n
 	}
+}
+
+// History returns a copy of the loop's message history. Used
+// by the compact skill to read the full history before
+// deciding whether to compact. Returns a copy (not a slice
+// header) so callers cannot accidentally mutate the loop's
+// state via the returned slice.
+func (l *Loop) History() []llm.Message {
+	if len(l.history) == 0 {
+		return nil
+	}
+	out := make([]llm.Message, len(l.history))
+	copy(out, l.history)
+	return out
+}
+
+// SetHistory replaces the loop's message history. Used by
+// the compact skill to install a compacted slice in place
+// of the original. The slice is copied so the caller's
+// backing array cannot mutate the loop's state.
+func (l *Loop) SetHistory(messages []llm.Message) {
+	if len(messages) == 0 {
+		l.history = nil
+		return
+	}
+	l.history = make([]llm.Message, len(messages))
+	copy(l.history, messages)
+}
+
+// SetContextManager wires the context-window manager and its
+// summarizer. Pass a nil mgr to disable the auto-compaction
+// path (v1.0-beta behavior). The summarizer is ignored when
+// mgr is nil; it MUST be non-nil if mgr is non-nil — passing
+// a non-nil mgr with a nil summarizer is a programming error
+// and will surface as a "compact: summarizer" error on the
+// first auto-compaction.
+func (l *Loop) SetContextManager(mgr *qcontext.Manager, summarizer qcontext.Summarizer) {
+	l.ctxMgr = mgr
+	l.summarizer = summarizer
 }
 
 // Memory returns the fact store, or nil if SetMemory was never
@@ -481,6 +538,15 @@ func (l *Loop) runStreamingWithHooks(ctx context.Context, schemas []llm.ToolDefi
 // messages are NEVER stored in history — they live in
 // systemMessages, so buildMessages is the only place that
 // composes the full LLM payload.
+//
+// If a context manager is wired (SetContextManager), it is
+// applied to the history here. The manager returns the
+// (possibly pruned, possibly compacted) slice; we do NOT
+// write the result back to l.history because that would
+// mean every auto-compaction DURING A SINGLE LLM CALL
+// would shrink the history, and a later call would
+// already see the short slice. Compaction is durable only
+// when the compact skill installs it (via SetHistory).
 func (l *Loop) buildMessages() []llm.Message {
 	system := l.systemMessages
 	if len(system) == 0 {
@@ -492,9 +558,24 @@ func (l *Loop) buildMessages() []llm.Message {
 	if len(l.history) == 0 {
 		return append([]llm.Message(nil), system...)
 	}
-	out := make([]llm.Message, 0, len(system)+len(l.history))
+	history := l.history
+	if l.ctxMgr != nil {
+		prepared, _, err := l.ctxMgr.PrepareForCall(context.Background(), history, l.summarizer)
+		if err != nil {
+			// Auto-compaction error: log and fall back
+			// to the original history. We do NOT abort
+			// the turn — a missing summary is a soft
+			// problem, the model can still answer.
+			if l.logger != nil {
+				l.logger.InfoStdout("CONTEXT", fmt.Sprintf("auto-compact failed: %v (continuing with full history)", err))
+			}
+		} else {
+			history = prepared
+		}
+	}
+	out := make([]llm.Message, 0, len(system)+len(history))
 	out = append(out, system...)
-	out = append(out, l.history...)
+	out = append(out, history...)
 	return out
 }
 

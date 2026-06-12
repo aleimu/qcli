@@ -85,3 +85,16 @@ llm:
 #         You are a coding sub-agent. Make focused edits, return a diff summary.
 #       max_turns: 8
 #       max_tokens: 30000
+
+# 上下文窗口管理 (v1.0-alpha PR3 引入)。当历史估算 token 超过
+# max_tokens * compact_threshold 时,自动把"老消息"压缩成一条 system
+# 摘要 (调一次 LLM),并始终裁剪超大 tool result (head+tail)。
+# 留空 = 使用默认 (max=30000, threshold=0.75, keep_recent=6, prune=500)。
+# max_tokens 设 0 或负数 = 关闭自动压缩, 仍可手动调 compact skill。
+# 详见 doc/CONTEXT_MEMORY_PLAN.md 第 6 章。
+#
+# context:
+#   max_tokens: 30000           # 模型有效窗口 (留 buffer 给响应)
+#   compact_threshold: 0.75     # 超过 75% 触发自动压缩
+#   keep_recent_messages: 6     # 最后 N 条不压缩
+#   tool_result_keep_chars: 500 # tool result 头尾裁剪阈值

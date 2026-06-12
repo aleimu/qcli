@@ -52,6 +52,34 @@ type Config struct {
 	// SubagentPreset shape. If Subagents is the zero value, the
 	// task skill registers with built-in defaults.
 	Subagents SubagentsConfig `yaml:"subagents"`
+
+	// Context governs the context-window manager (v1.0-rc).
+	// Fields map 1:1 to qcontext.Policy: max_tokens,
+	// compact_threshold, keep_recent_messages,
+	// tool_result_keep_chars. Zero values are filled in
+	// from qcontext.DefaultPolicy at startup.
+	Context ContextConfig `yaml:"context"`
+}
+
+// ContextConfig is the YAML shape of the optional
+// `context:` block. See doc/CONTEXT_MEMORY_PLAN.md §6.
+type ContextConfig struct {
+	// MaxTokens is the model's effective context window in
+	// tokens. Default 30000.
+	MaxTokens int `yaml:"max_tokens"`
+
+	// CompactThreshold (0..1) is the fraction of MaxTokens
+	// at which auto-compaction kicks in. Default 0.75.
+	CompactThreshold float64 `yaml:"compact_threshold"`
+
+	// KeepRecentMessages is the number of most-recent
+	// messages that are NEVER compacted. Default 6.
+	KeepRecentMessages int `yaml:"keep_recent_messages"`
+
+	// ToolResultKeepChars caps a single tool result's
+	// length. Results longer than 2*keep are head+tail
+	// truncated. Default 500. Set to 0 to disable.
+	ToolResultKeepChars int `yaml:"tool_result_keep_chars"`
 }
 
 // SubagentsConfig is the YAML shape of the optional `subagents:`
