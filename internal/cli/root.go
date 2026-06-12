@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/example/qcli/internal/agent"
+	"github.com/example/qcli/internal/agent/subagent"
 	"github.com/example/qcli/internal/config"
 	"github.com/example/qcli/internal/llm"
 	"github.com/example/qcli/internal/logging"
@@ -29,6 +30,7 @@ import (
 	memskill "github.com/example/qcli/internal/skill/memory"
 	"github.com/example/qcli/internal/skill/policy"
 	"github.com/example/qcli/internal/skill/shell"
+	taskskill "github.com/example/qcli/internal/skill/task"
 	"github.com/example/qcli/internal/ui"
 )
 
@@ -185,8 +187,76 @@ func installSandbox(cfg *config.Config) {
 	policy.SetGlobal(pol)
 }
 
+// installSubagents builds the preset table for the task skill.
+// If cfg.Subagents.Presets is empty, two built-in defaults
+// (researcher, coder) are installed so the LLM has at least
+// one preset to call. User-defined presets in config.yaml
+// REPLACE the defaults wholesale — we do not merge — so a user
+// who wants to keep the built-ins must include them in their
+// YAML.
+//
+// The returned (presets, defaultName) pair is passed straight
+// to taskskill.New. defaultName is "researcher" when the
+// built-in defaults are installed; otherwise we pick the first
+// preset alphabetically (deterministic, but the LLM should
+// always specify "agent" explicitly anyway).
+func installSubagents(cfg *config.Config, logger *logging.Logger) (taskskill.Presets, string) {
+	if len(cfg.Subagents.Presets) > 0 {
+		// User-defined presets win. Translate from
+		// config.SubagentPreset to subagent.Config.
+		out := make(taskskill.Presets, len(cfg.Subagents.Presets))
+		for name, p := range cfg.Subagents.Presets {
+			out[name] = subagent.Config{
+				Name:         name,
+				SystemPrompt: p.SystemPrompt,
+				MaxTurns:     p.MaxTurns,
+				MaxTokens:    p.MaxTokens,
+			}
+		}
+		// Pick the first preset alphabetically as default.
+		first := ""
+		for k := range out {
+			if first == "" || k < first {
+				first = k
+			}
+		}
+		if logger != nil {
+			logger.InfoStdout("MAIN", fmt.Sprintf("subagent presets loaded from config: %d (default=%q)", len(out), first))
+		}
+		return out, first
+	}
+	// Built-in defaults. These cover the two delegation
+	// patterns the LLM is most likely to need:
+	//   - "researcher" — read-only, returns a summary
+	//   - "coder"      — can edit files, returns a diff summary
+	defaults := taskskill.Presets{
+		"researcher": {
+			Name: "researcher",
+			SystemPrompt: "You are a research sub-agent. Your job is to answer a " +
+				"specific question with minimal side effects. Use shell/file tools " +
+				"to gather information, but do NOT modify any files. Return a " +
+				"concise summary (1-3 paragraphs) with file paths and line numbers.",
+			MaxTurns:  5,
+			MaxTokens: 20000,
+		},
+		"coder": {
+			Name: "coder",
+			SystemPrompt: "You are a coding sub-agent. Complete a focused " +
+				"implementation task. Use file/shell tools to read and edit. " +
+				"After completion, return a summary of what changed and any " +
+				"verification done (build/vet/test results).",
+			MaxTurns:  8,
+			MaxTokens: 30000,
+		},
+	}
+	if logger != nil {
+		logger.InfoStdout("MAIN", "subagent presets: using built-in defaults (researcher, coder) — set subagents.presets in config.yaml to override")
+	}
+	return defaults, "researcher"
+}
+
 // registerBuiltInSkills installs the built-in skills (shell, file,
-// memory). Tests may unregister these to inject fakes; main
+// memory, task). Tests may unregister these to inject fakes; main
 // callers should never need to.
 //
 // The memory skill is registered LAST so that the registry
@@ -195,12 +265,23 @@ func installSandbox(cfg *config.Config) {
 // table — memory should appear in that table once it is
 // registered). The skill itself does not depend on registry
 // order, so this is just a presentational concern.
-func registerBuiltInSkills(memMgr *memorypkg.Manager) {
+//
+// The task skill is registered after memory so its description
+// (which mentions delegation and isolated context) does not
+// need to be re-rendered into the system prompt mid-stream.
+// It needs an LLM adapter so sub-agents it spawns share the
+// same backend as the parent.
+func registerBuiltInSkills(memMgr *memorypkg.Manager, cfg *config.Config, adapter llm.Adapter, logger *logging.Logger) {
 	skill.Register(shell.New())
 	skill.Register(file.New())
 	if memMgr != nil {
 		skill.Register(memskill.New(memMgr))
 	}
+	// Task skill needs the subagents.presets block. If absent,
+	// built-in defaults (researcher, coder) are installed so the
+	// LLM has something to call. See installSubagents.
+	presets, defaultName := installSubagents(cfg, logger)
+	skill.Register(taskskill.New(presets, defaultName, adapter))
 }
 
 // loadSystemPrompts reads the prompt fragment files from
@@ -428,7 +509,7 @@ func Run(args []string) int {
 		}
 	}()
 
-	registerBuiltInSkills(memMgr)
+	registerBuiltInSkills(memMgr, cfg, adapter, logger)
 	installSandbox(cfg)
 
 	loop := agent.NewLoop(adapter, logger)

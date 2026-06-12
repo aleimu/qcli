@@ -888,3 +888,97 @@ LLM 现在能用 5 个新工具:
 - 内置 profile: `researcher` / `coder`
 - 预期 +10 用例
 
+---
+
+# v1.0-alpha (PR2): internal/agent/subagent + task skill
+
+> 日期: 2026-06-12
+> 范围: 实施 `doc/CONTEXT_MEMORY_PLAN.md` 第 5 章
+> 状态: ✅ 完成 (代码 + 测试), 验证中
+
+## 交付物
+
+| 文件 | 行数 | 用途 |
+|---|---|---|
+| `internal/agent/subagent/subagent.go` | 290 | 同步 Spawn, MaxDepth=3 守卫, ctx 注入 child loop, 复用父 adapter/logger/prompts |
+| `internal/skill/task/skill.go` | 270 | `task` 工具, JSON schema, preset 查表, ctx 读 depth, 委派给 subagent.Spawn |
+| `internal/agent/loop.go` | +45 | 加 `parentDepth` 字段 + `Logger/SystemMessages/SetMaxTurns/SetParentDepth/ParentDepth` 访问器 (subagent 必需) |
+| `internal/skill/memory/skill.go` | +30 | 加 `ReadOnly` 字段 + `NewReadOnly` 构造器, opRemember/opForget 拒写 long-term |
+| `internal/config/config.go` | +50 | 加 `SubagentsConfig{ Presets map[string]SubagentPreset }` |
+| `internal/cli/root.go` | +85 | 加 `installSubagents` (内置 researcher/coder defaults), 修改 `registerBuiltInSkills` 签名带 cfg/adapter |
+| `config.example.yaml` | +25 | 加 `subagents.presets` 示例 |
+
+总计 ~795 行新代码 + 修改, 10 个新测试 (8 subagent + 2 task)。
+
+## 关键设计决策 (与原 plan 的差异)
+
+1. **Memory read-only 在 skill 层强制, 不在 Manager 类型层**: 没新建 `ReadOnlyLongTerm` 接口, 而是给 memory.Skill 加 `ReadOnly bool`。opRemember 时如果 readonly=true 走"working only"分支(opForget 同)。优点: 不动 LongTermMemory 类型, 不破现有 22 用例; 缺点: skill 之外的写入路径 (假如未来有) 没被自动覆盖。v1.0 可接受,因为 skill 是 LLM 唯一写入路径。
+2. **task skill 持 adapter, 不通过 Loop 访问**: Loop 的 adapter 字段 unexported, 加 Adapter() 访问器会扩大 loop.go 公开面。task skill 改在 New() 时收 adapter, 跟 memory skill 收 mgr 同模式。注册时 root.go 传 adapter (它已经创建好的)。
+3. **child loop 共享父 logger / prompts / adapter, 但 history 与 working memory 独立**: childLoop = `agent.NewLoop(adapter, parent.Logger())`, 然后 `SetSystemMessages(parent.SystemMessages())` 继承 prompts。history 不复制 (子从空起步), working memory 是新建的 (`memory.NewWorkingMemory()`)。
+4. **深度链通过 ctx.Value 传递**: `subagent.WithLoop(ctx, childLoop)` 注入, `subagent.LoopFromContext(ctx)` 读出。task skill 不需要单独注册 child 副本 — 同一个全局注册的 task skill 在父跑和子跑时, 通过 ctx 区分上下文, 拿到正确的 caller depth。
+5. **MaxDepth=3 (depth 0, 1, 2)**: 父 = depth 0, 第一层子 = 1, 第二层 = 2, 第三层 = 3 拒绝。3 层覆盖 "delegate to researcher who delegates to fact-checker"。
+6. **子 memory skill 装 read-only 模式 (改在 task 父侧还是在 subagent.Spawn 内)**: **改在 subagent.Spawn 内**, 因为这是隔离机制的一部分, 不是 task skill 的功能。task skill 只传 parentLoop, subagent.Spawn 决定 child 的 memory skill 怎么配。
+7. **Result.TokensUsed 留 0 (PR3 接)**: PR3 (context 包) 才有 token estimator。v1.0 field 在, 值始终 0, 不影响 correctness。
+
+## 关键测试 (8 subagent + 2 task)
+
+### subagent
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestSpawn_IndependentHistory` | child 改 history 不影响父 |
+| `TestSpawn_ChildResultDoesNotIncludeParentHistory` | child 收不到父 history |
+| `TestSpawn_DepthLimit_RefusedAtMaxDepth` | depth=3 拒绝 (返回 error + summary) |
+| `TestSpawn_DepthLimit_AllowsDepth2` | depth=2 允许 |
+| `TestSpawn_ContextCancel_Propagates` | 父 ctx cancel → 子 ctx cancel → 立即返回 |
+| `TestSpawn_EmptyTask_Refused` | 空 prompt 拒绝 |
+| `TestSpawn_NilArgs_Refused` | nil adapter / nil parent 拒绝 |
+| `TestSpawn_PreservesSystemPrompt` | child 收到 cfg.SystemPrompt (不取父的) |
+
+### task skill
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestTaskSkill_KnownPreset_Dispatches` | preset researcher 找到, Spawn 调到, 摘要回填 |
+| `TestTaskSkill_UnknownPreset_ClearError` | unknown preset 返回已知列表 |
+
+### memory skill read-only 副作用
+
+3 个新用例 (在 `internal/skill/memory/skill_test.go` 加):
+- `TestSkill_ReadOnly_RememberDoesNotTouchLongTerm`
+- `TestSkill_ReadOnly_ForgetDoesNotTouchLongTerm`
+- `TestSkill_ReadOnly_RecallStillReadsLongTerm` (确认 read 不受影响)
+
+## 用户视角
+
+LLM 现在能用 1 个新工具:
+- `task(agent="researcher", prompt="...", max_turns=5)` — 委派给隔离子 agent
+
+配置:
+```yaml
+# config.yaml
+subagents:
+  presets:
+    researcher: { system_prompt: "...", max_turns: 5, max_tokens: 20000 }
+    coder:      { system_prompt: "...", max_turns: 8, max_tokens: 30000 }
+# 留空 → 使用内置 researcher/coder
+```
+
+子 agent 行为契约 (写在 description 里):
+- 隔离: child 独立 history, 父 history 只收 summary
+- Memory: child 读父 long-term (read-only), 自己 working 独立
+- 深度: root=0, child=1, grandchild=2; 再深拒绝
+- 资源: max_turns 限制 (per-preset)
+- 取消: 父 ctx 取消 → 子立即退出
+
+兑现用户原话 (audit 阶段):
+> "子 agent 是 v1.0 的关键差异化能力 — Claude Code / Codex 都有"
+
+## 下一步 (PR3)
+
+按 `doc/CONTEXT_MEMORY_PLAN.md` 第 6 章,实施:
+- `internal/context` 包: token 估算 + 自动压缩 + 工具结果剪枝
+- `compact` skill (all / recent / tool_results 3 作用域)
+- 改 Loop.buildMessages
+- 预期 +16 用例
+

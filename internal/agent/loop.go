@@ -52,6 +52,16 @@ type Loop struct {
 	// (after Load); nil-safe so unit tests that build a Loop directly
 	// do not need to set it.
 	memory *memorypkg.Manager
+
+	// parentDepth is the nesting depth of this loop in a
+	// sub-agent hierarchy. The root (parent) loop is depth 0;
+	// a sub-agent spawned by the parent is depth 1; a sub-sub
+	// agent is depth 2; etc. The subagent package refuses
+	// to spawn when the would-be child's depth would exceed
+	// 3 (i.e. parentDepth >= 3 at spawn time). This bounds
+	// recursive task-skill calls and prevents runaway
+	// delegation.
+	parentDepth int
 }
 
 // NewLoop creates an Agent Loop.
@@ -98,6 +108,48 @@ func (l *Loop) SetSystemMessages(messages []llm.Message) {
 // (useful for tests that want to keep the loop pure).
 func (l *Loop) SetMemory(m *memorypkg.Manager) {
 	l.memory = m
+}
+
+// SetParentDepth records the nesting depth of this loop in a
+// sub-agent tree. 0 = the user-facing root loop; 1 = first-level
+// sub-agent; 2 = second-level; 3+ is rejected at spawn time by
+// the subagent package. The subagent.Spawn helper calls this
+// automatically when building a child loop.
+func (l *Loop) SetParentDepth(d int) {
+	l.parentDepth = d
+}
+
+// ParentDepth returns this loop's nesting depth. The task skill
+// reads this to decide whether further delegation is allowed.
+func (l *Loop) ParentDepth() int {
+	return l.parentDepth
+}
+
+// Logger returns the loop's logger. May be nil if the loop was
+// constructed without one (test-only). The subagent package
+// uses this to share a single logger with the child loop so
+// child activity shows up in the same log stream.
+func (l *Loop) Logger() *logging.Logger {
+	return l.logger
+}
+
+// SystemMessages returns the prompt fragment bundle previously
+// installed by SetSystemMessages, or nil if the loop is using
+// the hardcoded default. The subagent package uses this to
+// share the parent's prompt fragments with the child (so the
+// child inherits project conventions, style guide, etc.).
+func (l *Loop) SystemMessages() []llm.Message {
+	return l.systemMessages
+}
+
+// SetMaxTurns sets the maximum number of LLM↔tool cycles the
+// loop will run before bailing. Used by the subagent package to
+// cap child loops at the preset's MaxTurns. A value <= 0 is
+// ignored (the loop keeps its current setting).
+func (l *Loop) SetMaxTurns(n int) {
+	if n > 0 {
+		l.maxTurns = n
+	}
 }
 
 // Memory returns the fact store, or nil if SetMemory was never

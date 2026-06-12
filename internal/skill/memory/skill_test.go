@@ -243,3 +243,107 @@ func TestSkill_ToolSchema(t *testing.T) {
 		t.Error("schema Function.Description empty")
 	}
 }
+
+// ----------------------------------------------------------------
+// ReadOnly mode (PR2: sub-agent isolation).
+//
+// The subagent package constructs a read-only memory skill for
+// child loops so writes do not leak to the parent's long-term
+// JSONL. These three tests pin that contract:
+//
+//   - remember goes to working only
+//   - forget removes from working only
+//   - recall/search/list still see long-term (read-only is
+//     write-only restricted)
+// ----------------------------------------------------------------
+
+func TestSkill_ReadOnly_RememberDoesNotTouchLongTerm(t *testing.T) {
+	mgr, dir := makeManager(t)
+	s := NewReadOnly(mgr)
+	ctx := context.Background()
+
+	// Pre-seed long-term with a sentinel value so we can prove
+	// the sub-agent's remember did NOT overwrite it. We do this
+	// via the working memory (long-term write goes through the
+	// non-readonly skill path in a separate step). Actually,
+	// for this test the simpler proof is: the long-term JSONL
+	// files on disk are NOT modified.
+	_ = dir
+
+	out, err := s.Execute(ctx, `{"operation":"remember","key":"sub_k","value":"sub_v","tags":["t1"]}`)
+	if err != nil {
+		t.Fatalf("remember: %v", err)
+	}
+	// Output should signal read-only mode.
+	if !strings.Contains(out, "read-only") {
+		t.Errorf("output should mention read-only, got: %q", out)
+	}
+	// Working memory WAS updated.
+	if _, ok := mgr.Working().Recall("sub_k"); !ok {
+		t.Error("working memory was not updated by read-only remember")
+	}
+	// Project long-term is still empty (no AppendEntry was called).
+	if mgr.ProjectLongTerm().Size() != 0 {
+		t.Errorf("project long-term has %d entries, want 0 (read-only must not write)", mgr.ProjectLongTerm().Size())
+	}
+	if mgr.UserLongTerm().Size() != 0 {
+		t.Errorf("user long-term has %d entries, want 0 (read-only must not write)", mgr.UserLongTerm().Size())
+	}
+}
+
+func TestSkill_ReadOnly_ForgetDoesNotTouchLongTerm(t *testing.T) {
+	mgr, _ := makeManager(t)
+	// Pre-seed BOTH layers with the same key so we can verify
+	// read-only forget leaves long-term alone but still drops
+	// from working.
+	if err := mgr.Working().Remember("shared", "v1", "test", "t"); err != nil {
+		t.Fatalf("working seed: %v", err)
+	}
+	// Seed long-term directly (bypass skill so we are not
+	// measuring the read-only flag in the seed step).
+	if err := mgr.UserLongTerm().AppendEntry(memorypkg.Entry{
+		Key: "shared", Value: "v1", Source: "test", Tags: []string{"t"},
+	}); err != nil {
+		t.Fatalf("userLT seed: %v", err)
+	}
+
+	s := NewReadOnly(mgr)
+	out, err := s.Execute(context.Background(), `{"operation":"forget","key":"shared"}`)
+	if err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	if !strings.Contains(out, "read-only") {
+		t.Errorf("output should mention read-only, got: %q", out)
+	}
+	// Working memory forgot it.
+	if _, ok := mgr.Working().Recall("shared"); ok {
+		t.Error("working memory still has 'shared' after read-only forget")
+	}
+	// Long-term still has it.
+	if mgr.UserLongTerm().Size() != 1 {
+		t.Errorf("user long-term size = %d, want 1 (read-only must not touch long-term)", mgr.UserLongTerm().Size())
+	}
+}
+
+func TestSkill_ReadOnly_RecallStillReadsLongTerm(t *testing.T) {
+	mgr, _ := makeManager(t)
+	// Seed user-level long-term only (no working entry).
+	if err := mgr.UserLongTerm().AppendEntry(memorypkg.Entry{
+		Key: "indented_with", Value: "tabs", Source: "user", Tags: []string{"style"},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	s := NewReadOnly(mgr)
+	out, err := s.Execute(context.Background(), `{"operation":"recall","key":"indented_with"}`)
+	if err != nil {
+		t.Fatalf("recall: %v", err)
+	}
+	// Read-only must NOT block read access. The value should
+	// come back from long-term.
+	if !strings.Contains(out, "tabs") {
+		t.Errorf("recall did not return long-term value, got: %q", out)
+	}
+	if !strings.Contains(out, "user") {
+		t.Errorf("recall should label the source as 'user' (long-term), got: %q", out)
+	}
+}

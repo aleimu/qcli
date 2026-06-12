@@ -63,3 +63,25 @@ llm:
 #   project_path: ".qcli/memory.jsonl"
 #   auto_load: true
 #   auto_save: true
+
+# Sub-agent 预设 (v1.0-alpha PR2 引入)。LLM 通过 task skill 调用
+# 隔离的子 agent 执行自包含任务。预设自定义 system prompt 和
+# max_turns。留空 = 使用内置 (researcher, coder)。
+#   - researcher: 只读,返回摘要 (代码探索 / 信息收集)
+#   - coder:      可编辑,返回 diff 摘要
+# 嵌套深度硬上限 = 3 (root 0, child 1, grandchild 2; 再深拒绝)。
+# 子 agent 默认读父 long-term 但不写 (memory skill 标 readonly)。
+# 详见 doc/CONTEXT_MEMORY_PLAN.md 第 5 章。
+#
+# subagents:
+#   presets:
+#     researcher:
+#       system_prompt: |
+#         You are a research sub-agent. Read-only, return a summary.
+#       max_turns: 5
+#       max_tokens: 20000
+#     coder:
+#       system_prompt: |
+#         You are a coding sub-agent. Make focused edits, return a diff summary.
+#       max_turns: 8
+#       max_tokens: 30000

@@ -42,6 +42,49 @@ type Config struct {
 	// (UserPath=~/.qcli/memory.jsonl, ProjectPath=.qcli/memory.jsonl,
 	// AutoLoad=true, AutoSave=true).
 	Memory MemoryConfig `yaml:"memory"`
+
+	// Subagents governs the `task` skill's delegation profiles.
+	// The user-facing LLM picks a preset by name (e.g.
+	// "researcher" or "coder") and the subagent package runs a
+	// fresh loop with the preset's system prompt and resource
+	// caps. Two presets ship built-in (researcher, coder); users
+	// can add more in config.yaml — they all share the same
+	// SubagentPreset shape. If Subagents is the zero value, the
+	// task skill registers with built-in defaults.
+	Subagents SubagentsConfig `yaml:"subagents"`
+}
+
+// SubagentsConfig is the YAML shape of the optional `subagents:`
+// block. The Presets map is keyed by the name the LLM will use
+// when calling the task skill (e.g. {"agent": "researcher"}).
+//
+// Unknown preset names passed by the LLM are rejected with a
+// clear error rather than silently falling back to a default —
+// silent fallback would mask a typo and waste a turn.
+type SubagentsConfig struct {
+	// Presets is keyed by preset name (lowercase, snake_case).
+	// Common keys: "researcher", "coder". Users can add their own.
+	Presets map[string]SubagentPreset `yaml:"presets"`
+}
+
+// SubagentPreset is the YAML shape of one entry under
+// `subagents.presets.<name>`. All fields are optional; defaults
+// are applied in subagent.Spawn if a field is the zero value.
+type SubagentPreset struct {
+	// SystemPrompt is sent as the first message of the
+	// sub-agent's loop. The user typically encodes the
+	// sub-agent's role and tool-use policy here.
+	SystemPrompt string `yaml:"system_prompt"`
+
+	// MaxTurns caps how many LLM↔tool cycles the sub-agent
+	// can run before being torn down. Default 5.
+	MaxTurns int `yaml:"max_turns"`
+
+	// MaxTokens caps the estimated token budget for the
+	// sub-agent's accumulated context. The subagent package
+	// does not yet enforce a hard cap (PR3 will); this is
+	// for documentation and future use. Default 20000.
+	MaxTokens int `yaml:"max_tokens"`
 }
 
 // MemoryConfig is the YAML shape of the optional `memory:` block.

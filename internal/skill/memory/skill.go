@@ -38,6 +38,21 @@ import (
 // Skill implements the memory tool.
 type Skill struct {
 	mgr *memorypkg.Manager
+
+	// ReadOnly, when true, causes write operations (remember,
+	// forget) to touch the working memory only — they will NOT
+	// append to or rewrite the long-term JSONL. Read operations
+	// (recall, search, list) are unchanged: the long-term layers
+	// are still consulted.
+	//
+	// Why this exists: sub-agents share the parent's long-term
+	// memory for context (so the researcher sub-agent can recall
+	// project conventions the parent already knows) but must not
+	// be allowed to write to the parent's long-term — that would
+	// leak the sub-task's transient findings into permanent,
+	// cross-session storage. The subagent package creates a
+	// read-only memory skill and passes it to the child loop.
+	ReadOnly bool
 }
 
 // New creates a memory skill backed by the given manager.
@@ -45,6 +60,18 @@ type Skill struct {
 // rather than panicking, so an unconfigured qcli can still start.
 func New(mgr *memorypkg.Manager) *Skill {
 	return &Skill{mgr: mgr}
+}
+
+// NewReadOnly is like New but the returned skill refuses to write
+// to long-term memory. Sub-agents use this so they can read parent
+// long-term context without being able to leak writes back.
+//
+// Calls to remember/forget will still touch the working layer (so
+// the sub-agent itself can use the fact within its own short life),
+// but the long-term JSONL files are not modified. This is enforced
+// at the skill boundary — we do not have to rewire the Manager.
+func NewReadOnly(mgr *memorypkg.Manager) *Skill {
+	return &Skill{mgr: mgr, ReadOnly: true}
 }
 
 // Name returns the skill name (used for tool_calls and registry).
@@ -156,6 +183,12 @@ func (s *Skill) opRemember(a args) (string, error) {
 	if err := s.mgr.Working().Remember(a.Key, a.Value, "agent", tags...); err != nil {
 		return "", err
 	}
+	// ReadOnly (sub-agent mode): the fact is stored in the
+	// sub-agent's working memory only. Do NOT touch long-term —
+	// the parent's persistent state stays clean.
+	if s.ReadOnly {
+		return fmt.Sprintf("remembered %q in working memory only (sub-agent read-only)", a.Key), nil
+	}
 	// Long-term: pick project if available, else user
 	lt := s.mgr.ProjectLongTerm()
 	target := "user-level"
@@ -212,6 +245,17 @@ func (s *Skill) opRecall(a args) (string, error) {
 func (s *Skill) opForget(a args) (string, error) {
 	if a.Key == "" {
 		return "", fmt.Errorf("memory.forget: 'key' is required")
+	}
+	// ReadOnly: drop from this sub-agent's working memory only.
+	// The parent's long-term is untouched. This is what makes
+	// "read-only" meaningful — without this branch, a sub-agent
+	// could mass-delete the parent's permanent facts.
+	if s.ReadOnly {
+		deleted := s.mgr.Working().Forget(a.Key)
+		if !deleted {
+			return fmt.Sprintf("no entry for key %q in working memory (nothing to forget)", a.Key), nil
+		}
+		return fmt.Sprintf("forgot %q from working memory only (sub-agent read-only)", a.Key), nil
 	}
 	deleted := s.mgr.Working().Forget(a.Key)
 	// Forget on long-term: pick the layer that owns the entry.
