@@ -484,3 +484,86 @@ func TestOpenAI_Stream_CancelMidStream(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenAI_NonStreaming_RetriesOn429 verifies PR1-robustness: a
+// 429 (rate limited) response triggers one backoff-and-retry, and the
+// successful retry is what the caller sees.
+func TestOpenAI_NonStreaming_RetriesOn429(t *testing.T) {
+	var calls atomic.Int32
+	srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"type":"rate_limit","message":"slow down"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"choices":[{"index":0,"message":{"role":"assistant","content":"after-retry"},"finish_reason":"stop"}]
+		}`)
+	})
+	defer srv.Close()
+
+	a := NewOpenAIAdapter("k", "m", srv.URL, nil)
+	// Shorten the backoff so the test is quick (override the field
+	// to keep this independent of production timings).
+	origDelays := retryDelays
+	retryDelays = [...]time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { retryDelays = origDelays })
+
+	_, content, err := a.NonStreaming(context.Background(), nil, nil)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got err: %v", err)
+	}
+	if content != "after-retry" {
+		t.Errorf("content=%q, want %q", content, "after-retry")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("server saw %d calls, want 2 (1 failed + 1 retried)", got)
+	}
+}
+
+// TestOpenAI_NonStreaming_RespectsTimeout verifies PR1-robustness: the
+// adapter uses a per-request http.Client with a finite timeout. A
+// stalled server must surface as a timeout error, not a hang.
+//
+// doWithRetry retries up to len(retryDelays)+1 times on transient
+// errors, so a stalled server may consume N timeout windows. We
+// shorten both the client timeout AND the retry backoff so the test
+// stays quick.
+func TestOpenAI_NonStreaming_RespectsTimeout(t *testing.T) {
+	gate := make(chan struct{})
+	srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Hold the connection until the gate is released by the test's
+		// deferred close(gate). This forces the client to time out
+		// (its body never completes).
+		<-gate
+	})
+	// Defer LIFO: srv.Close must run AFTER the gate is closed, otherwise
+	// srv.Close blocks waiting for the handler to return.
+	defer srv.Close()
+	defer close(gate)
+
+	a := NewOpenAIAdapter("k", "m", srv.URL, nil)
+	// Short client timeout and zero backoff between retries so the
+	// total elapsed is dominated by 3 × client.Timeout.
+	a.client = &http.Client{Timeout: 300 * time.Millisecond}
+	origDelays := retryDelays
+	retryDelays = [...]time.Duration{0, 0}
+	t.Cleanup(func() { retryDelays = origDelays })
+
+	start := time.Now()
+	_, _, err := a.NonStreaming(context.Background(), nil, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error, got nil")
+	}
+	// 3 attempts × 300ms = 900ms worst case, plus slack for goroutine
+	// scheduling. Hard upper bound of 2s catches "no timeout" bugs.
+	if elapsed > 2*time.Second {
+		t.Errorf("elapsed=%s, expected <= 2s (3 attempts × 300ms timeout)", elapsed)
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("elapsed=%s, expected >= 200ms (timeout should actually fire)", elapsed)
+	}
+}

@@ -89,7 +89,7 @@ func (s *Skill) Execute(ctx context.Context, input string) (string, error) {
 		return "File written successfully", nil
 
 	default:
-		return "", nil
+		return "", fmt.Errorf("unknown operation %q (want 'read' or 'write')", args.Operation)
 	}
 }
 

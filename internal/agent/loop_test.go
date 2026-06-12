@@ -586,3 +586,121 @@ func TestLoop_RunOnce_MaxTurnsExceeded(t *testing.T) {
 		t.Errorf("err=%q, want it to mention max turns", err)
 	}
 }
+
+// TestLoop_Run_MultipleToolCalls_AllExecuted is a regression test for
+// the PR1-robustness fix: the old Run() loop only processed the first
+// tool call per LLM turn, throwing away the rest. The new code (Run
+// delegates to runTurn) must execute ALL of them in one batch, then
+// do a single continuation LLM call.
+func TestLoop_Run_MultipleToolCalls_AllExecuted(t *testing.T) {
+	// First LLM call returns 2 parallel tool calls; second returns final.
+	tc1 := makeEchoCall("c1", "alpha")
+	tc2 := makeEchoCall("c2", "beta")
+	adapter := &scriptAdapter{
+		steps: []scriptStep{
+			{toolCalls: []llm.ToolCall{tc1, tc2}, content: "calling two"},
+			{content: "done with two"},
+		},
+	}
+	loop, echo := freshLoop(t, adapter)
+
+	resp, _, err := loop.Run(context.Background(), "two at once")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp != "done with two" {
+		t.Errorf("resp=%q want %q", resp, "done with two")
+	}
+	// Both echoes should have been invoked, with the correct args.
+	if len(echo.calls) != 2 {
+		t.Fatalf("echo called %d times, want 2: %v", len(echo.calls), echo.calls)
+	}
+	if echo.calls[0] != `{"msg":"alpha"}` {
+		t.Errorf("first call args=%q", echo.calls[0])
+	}
+	if echo.calls[1] != `{"msg":"beta"}` {
+		t.Errorf("second call args=%q", echo.calls[1])
+	}
+	// And the LLM was called exactly twice (first batch + continuation).
+	if got := adapter.Calls(); got != 2 {
+		t.Errorf("NonStreaming called %d times, want 2 (one batch + one continuation)", got)
+	}
+}
+
+// TestLoop_RunOnce_HistoryTruncated is a regression test for the
+// PR1-robustness fix: Loop.MaxHistoryMessages bounds the history.
+//
+// Truncation runs at the START of each runTurn iteration (so the
+// LLM call payload is bounded). End-of-runTurn state is therefore
+// cap+1: cap messages pre-truncation plus the just-appended
+// assistant reply. On the next turn, the truncate brings it back to
+// cap. The test asserts that end-of-function state stays within
+// cap+1 AND that truncation actually fired (without it, 5 turns
+// would produce 10 messages).
+func TestLoop_RunOnce_HistoryTruncated(t *testing.T) {
+	// Each turn: 1 user + 1 assistant (no tool calls). 5 turns, cap 3.
+	adapter := &scriptAdapter{
+		steps: []scriptStep{
+			{content: "r1"},
+			{content: "r2"},
+			{content: "r3"},
+			{content: "r4"},
+			{content: "r5"},
+		},
+	}
+	loop, _ := freshLoop(t, adapter)
+	loop.MaxHistoryMessages = 3
+
+	for i := 1; i <= 5; i++ {
+		msg := fmt.Sprintf("turn %d", i)
+		_, err := loop.RunOnce(context.Background(), msg, Hooks{})
+		if err != nil {
+			t.Fatalf("turn %d: unexpected err: %v", i, err)
+		}
+	}
+	// End-of-turn state is at most cap+1 (the just-appended assistant).
+	if got := len(loop.history); got > loop.MaxHistoryMessages+1 {
+		t.Errorf("history length %d exceeds cap+1=%d (truncation should have run)", got, loop.MaxHistoryMessages+1)
+	}
+	// Sanity: without truncation, history would be 10 (5 user + 5
+	// assistant). Confirm truncation actually fired by checking the
+	// final message is the most recent assistant reply (not the
+	// original "turn 1" user message).
+	if got := len(loop.history); got >= 10 {
+		t.Errorf("history not truncated: got %d, want <10 (cap=%d)", got, loop.MaxHistoryMessages)
+	}
+	if last := loop.history[len(loop.history)-1]; last.Content != "r5" {
+		t.Errorf("last history msg content=%q, want %q (old messages should have been dropped)", last.Content, "r5")
+	}
+}
+
+// TestLoop_Run_ToolFailure_DoesNotPoisonHistory verifies that when a
+// skill returns an error, the loop sends the error string to the
+// model (as a tool result) and the model can recover and produce a
+// final answer. The agent loop should not abort on tool errors.
+func TestLoop_Run_ToolFailure_DoesNotPoisonHistory(t *testing.T) {
+	prev := snapshotRegistry()
+	t.Cleanup(func() { restoreRegistry(prev) })
+
+	failing := &errorSkill{}
+	registerForTest(failing)
+
+	adapter := &scriptAdapter{
+		steps: []scriptStep{
+			{toolCalls: []llm.ToolCall{makeEchoCall("c1", "boom")}, content: ""},
+			{content: "I saw the failure, here's my plan"},
+		},
+	}
+	loop := NewLoop(adapter, nil)
+
+	resp, _, err := loop.Run(context.Background(), "trigger a failure")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp != "I saw the failure, here's my plan" {
+		t.Errorf("resp=%q", resp)
+	}
+	if failing.calls != 1 {
+		t.Errorf("failing skill called %d times, want 1", failing.calls)
+	}
+}

@@ -34,15 +34,24 @@ type Loop struct {
 	//            continuation calls (after a tool result) always go NonStreaming
 	//            because the model typically returns a short reply and we need
 	//            the full payload atomically to feed the next tool call.
+
+	// MaxHistoryMessages bounds the conversation history size. When the
+	// history grows past this limit, the oldest non-system messages are
+	// truncated at the start of each turn. Default 50. Set to 0 to
+	// disable truncation (NOT recommended: a long session will hit the
+	// LLM's context window limit and the model will start losing track
+	// of the conversation).
+	MaxHistoryMessages int
 }
 
 // NewLoop creates an Agent Loop.
 func NewLoop(adapter llm.Adapter, logger *logging.Logger) *Loop {
 	return &Loop{
-		adapter:   adapter,
-		logger:    logger,
-		maxTurns:  10,
-		streaming: false,
+		adapter:            adapter,
+		logger:             logger,
+		maxTurns:           10,
+		streaming:          false,
+		MaxHistoryMessages: 50,
 	}
 }
 
@@ -139,104 +148,49 @@ func (l *Loop) ClearHistory() {
 	l.history = []llm.Message{}
 }
 
-// Run executes one full turn. The first LLM call per turn uses SSE streaming
-// when Loop.streaming is true AND there is no prior tool result in history
-// (Plan C hybrid mode). All continuation calls (after a tool result) always
-// go through NonStreaming so we receive the complete payload atomically and
-// can feed the next tool result without race conditions.
+// Run executes one full turn, returning the final assistant text plus
+// a one-element Turn slice for backward compatibility.
+//
+// The first LLM call per turn uses SSE streaming when Loop.streaming is
+// true AND there is no prior tool result in history (Plan C hybrid
+// mode). All continuation calls (after a tool result) always go
+// through NonStreaming so we receive the complete payload atomically
+// and can feed the next tool result without race conditions.
+//
+// PR1-robustness: Run is now a thin shim over the same runTurn that
+// RunOnce uses. This eliminates a parallel, slightly-buggy loop that
+// was serialising parallel tool_calls (one LLM call per call instead
+// of one LLM call per batch).
 func (l *Loop) Run(ctx context.Context, userInput string) (string, []Turn, error) {
 	turn := Turn{UserMsg: userInput}
 	l.AddMessage("user", userInput)
 
-	schemas := skill.GetSchemas()
-	l.logger.Debug("AGENT", fmt.Sprintf("messages to LLM (%d), tools (%d)", len(l.history), len(schemas)))
-
-	// Plan C dispatch: stream only on the FIRST LLM call per turn.
-	// Continuations (after a tool result) always use NonStreaming.
-	useStream := l.streaming && !l.hasPriorToolResult()
-	var toolCalls []llm.ToolCall
-	var content string
-	var err error
-	if useStream {
-		l.logger.Debug("AGENT", "first call: using SSE Stream (Plan C)")
-		toolCalls, content, err = l.runStreaming(ctx, schemas)
-	} else {
-		l.logger.Debug("AGENT", "using NonStreaming")
-		toolCalls, content, err = l.adapter.NonStreaming(ctx, l.buildMessages(), schemas)
+	// TUI consumes text via logger.StreamWrite and tool events via
+	// logger.Result. Adapt those into the Hooks shape so we can
+	// share runTurn with RunOnce.
+	hooks := Hooks{
+		OnTextChunk: func(text string) {
+			if l.logger != nil {
+				l.logger.StreamWrite(text)
+			}
+		},
+		OnToolCall: func(name, _, result string) {
+			// turn.ToolName/Result are single-field — they hold the
+			// last tool event of the turn. For multi-tool batches we
+			// accept that the return value only describes the
+			// final tool; the LLM's full response is in the
+			// returned string anyway.
+			turn.ToolName = name
+			turn.ToolResult = result
+		},
 	}
+
+	resp, err := l.runTurn(ctx, hooks)
 	if err != nil {
-		l.logger.Debug("AGENT", fmt.Sprintf("LLM call error: %v", err))
-		return "", nil, fmt.Errorf("LLM call error: %w", err)
+		return "", nil, err
 	}
-
-	// Print the text content. Streaming path already writes chunks via
-	// StreamWrite inside runStreaming; we still log to INFO/result streams
-	// here for parity with the NonStreaming path.
-	if content != "" {
-		l.logger.Info("LLM", content)
-		if !useStream {
-			l.logger.StreamWrite(content)
-		}
-	}
-
-	l.logger.Debug("AGENT", fmt.Sprintf("tool_calls received: %d", len(toolCalls)))
-
-	// Handle tool calls ONE AT A TIME.
-	// MiniMax requires: each tool result sent separately, followed by continuation.
-	for len(toolCalls) > 0 {
-		// Process only the FIRST tool call this turn
-		tc := toolCalls[0]
-		l.logger.Info("TOOL", fmt.Sprintf("calling skill %q with input %s", tc.ToolName(), truncate(tc.Arguments(), 200)))
-
-		s, ok := skill.Get(tc.ToolName())
-		var result string
-		if !ok {
-			result = fmt.Sprintf("error: skill %q not found", tc.ToolName())
-		} else {
-			var err error
-			result, err = s.Execute(ctx, tc.Arguments())
-			if err != nil {
-				result = fmt.Sprintf("error: %v", err)
-			}
-		}
-		turn.ToolName = tc.ToolName()
-		turn.ToolResult = result
-		l.logger.Result("TOOL", fmt.Sprintf("%s result: %s", tc.ToolName(), truncate(result, 200)))
-
-			// Truncate tool result to avoid API issues with very long outputs
-			if len(result) > 300 {
-				result = result[:300] + "...[truncated]"
-			}
-			// Replace newlines/special chars for API compatibility
-			result = strings.ReplaceAll(result, "\r\n", " ")
-			result = strings.ReplaceAll(result, "\n", " ")
-			result = strings.ReplaceAll(result, "\t", " ")
-			// Remove non-ASCII characters (PowerShell output can contain OEM box chars)
-			result = stripNonASCII(result)
-
-		// Add assistant message (with ONLY this tool call) and tool result
-		l.AddAssistantMessageWithToolCalls(content, []llm.ToolCall{tc})
-		l.AddToolResult(tc.ID, result)
-
-		// Continue with tool result — get model's next response
-		l.logger.Debug("AGENT", "calling NonStreaming with tool result...")
-		newToolCalls, newContent, err := l.adapter.NonStreaming(ctx, l.buildMessages(), schemas)
-		if err != nil {
-			l.logger.Debug("AGENT", fmt.Sprintf("continue NonStreaming error: %v", err))
-			break
-		}
-		if newContent != "" {
-			l.logger.Info("LLM", newContent)
-			l.logger.StreamWrite(newContent)
-		}
-
-		// Move to next iteration with updated state
-		toolCalls = newToolCalls
-		content = newContent
-	}
-
-	turn.LLMResp = content
-	return turn.LLMResp, []Turn{turn}, nil
+	turn.LLMResp = resp
+	return resp, []Turn{turn}, nil
 }
 
 // runStreaming drains the Adapter.Stream channel and assembles the
@@ -319,6 +273,11 @@ func (l *Loop) RunOnce(ctx context.Context, userMessage string, hooks Hooks) (st
 // use NonStreaming for atomic tool-call payload.
 func (l *Loop) runTurn(ctx context.Context, hooks Hooks) (string, error) {
 	schemas := skill.GetSchemas()
+
+	// PR1-robustness: bound history size. Without this, a long
+	// session will eventually hit the LLM's context window and the
+	// model will start losing track of earlier messages.
+	l.truncateHistoryIfNeeded()
 	for turn := 0; turn < l.maxTurns; turn++ {
 		// Plan C dispatch: stream only on the FIRST LLM call per turn.
 		// Continuations (after a tool result) always use NonStreaming.
@@ -438,6 +397,31 @@ func (l *Loop) buildMessages() []llm.Message {
 		}
 	}
 	return l.history
+}
+
+// truncateHistoryIfNeeded drops the oldest non-system messages when
+// the history grows past Loop.MaxHistoryMessages. The system prompt
+// is always preserved (it's added by buildMessages, not stored in
+// history). The truncation is a soft cut at message boundaries; we
+// keep at least the most recent user/assistant/tool sequence intact
+// so the model always sees the current "exchange".
+//
+// PR1-robustness: bounds the per-turn payload sent to the LLM and
+// prevents context-window overflow on long sessions.
+func (l *Loop) truncateHistoryIfNeeded() {
+	if l.MaxHistoryMessages <= 0 || len(l.history) <= l.MaxHistoryMessages {
+		return
+	}
+	// Drop the oldest excess. This is intentionally naive — we
+	// could later implement "summarize first N messages into a
+	// single system message", but for now trimming is good enough
+	// and predictable.
+	excess := len(l.history) - l.MaxHistoryMessages
+	if l.logger != nil {
+		l.logger.Debug("AGENT", fmt.Sprintf("truncating history: dropping %d oldest messages (cap=%d, had=%d)",
+			excess, l.MaxHistoryMessages, len(l.history)))
+	}
+	l.history = l.history[excess:]
 }
 
 // BuildSystemPrompt creates a dynamic system prompt with environment context and skill descriptions.

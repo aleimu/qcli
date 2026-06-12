@@ -9,9 +9,19 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/example/qcli/internal/logging"
 )
+
+// Default HTTP timeouts. Without these, http.DefaultClient has Timeout=0
+// (no timeout) — a stalled SSE connection can hang forever.
+const defaultRequestTimeout = 60 * time.Second
+
+// retryDelays is the backoff schedule for transient HTTP errors
+// (429, 502, 503, 504). Index = retry number; len(retryDelays) means
+// at most len(retryDelays) retries after the first attempt.
+var retryDelays = [...]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
 // OpenAIAdapter uses standard net/http to call OpenAI-compatible APIs.
 type OpenAIAdapter struct {
@@ -19,6 +29,11 @@ type OpenAIAdapter struct {
 	model   string
 	baseURL string
 	logger  *logging.Logger
+	// client is the *http.Client used for all requests. Tests can
+	// replace it to point at an httptest.Server. The default has a
+	// 60s overall timeout — http.DefaultClient has no timeout, which
+	// is a footgun for SSE streams.
+	client *http.Client
 }
 
 // NewOpenAIAdapter creates an OpenAI-compatible adapter.
@@ -28,7 +43,83 @@ func NewOpenAIAdapter(apiKey, model, baseURL string, logger *logging.Logger) *Op
 		model:   model,
 		baseURL: baseURL,
 		logger:  logger,
+		client:  &http.Client{Timeout: defaultRequestTimeout},
 	}
+}
+
+// isRetryableStatus reports whether the given HTTP status code should
+// trigger a backoff-and-retry. The codes here are the ones a healthy
+// LLM provider commonly returns when it briefly hiccups: rate limit
+// (429) and gateway overload (502/503/504). 5xx in the 500/501/505+
+// range are typically bugs and aren't retried.
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// doWithRetry executes the given request with backoff retry on
+// transient HTTP errors. It is the NonStreaming path's choke point —
+// Stream is not retried because partial SSE responses are not
+// idempotent and resuming mid-stream is out of scope.
+//
+// The provided req is consumed on first use; a clone is made for each
+// retry so the original request body can be re-read.
+func (a *OpenAIAdapter) doWithRetry(ctx context.Context, req *http.Request) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt <= len(retryDelays); attempt++ {
+		if attempt > 0 {
+			// Honor ctx cancellation between retries.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(retryDelays[attempt-1]):
+			}
+			if a.logger != nil {
+				a.logger.Debug("OPENAI", fmt.Sprintf("retry %d/%d after backoff", attempt, len(retryDelays)))
+			}
+		}
+		// Clone the request so the body is re-readable on retry.
+		// We must construct a fresh Reader from the original body
+		// each time.
+		var bodyBytes []byte
+		if req.Body != nil {
+			var err error
+			bodyBytes, err = io.ReadAll(req.Body)
+			if err != nil {
+				return nil, fmt.Errorf("read request body: %w", err)
+			}
+			_ = req.Body.Close()
+		}
+		clone := req.Clone(ctx)
+		if bodyBytes != nil {
+			clone.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		}
+
+		resp, err := a.client.Do(clone)
+		if err != nil {
+			lastErr = err
+			// Network errors are retryable (ctx.Canceled is not).
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		// Got a response. Decide whether to retry.
+		if isRetryableStatus(resp.StatusCode) {
+			// Drain the body so the connection can be reused.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("status %d", resp.StatusCode)
+			continue
+		}
+		return resp, nil
+	}
+	return nil, fmt.Errorf("giving up after %d attempts: %w", len(retryDelays)+1, lastErr)
 }
 
 func (a *OpenAIAdapter) Name() string { return "openai" }
@@ -90,7 +181,7 @@ func (a *OpenAIAdapter) NonStreaming(ctx context.Context, messages []Message, to
 		a.logger.Debug("OPENAI", fmt.Sprintf("POST model=%s tools=%d", a.model, len(tools)))
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.doWithRetry(ctx, req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -125,10 +216,17 @@ func (a *OpenAIAdapter) NonStreaming(ctx context.Context, messages []Message, to
 		return nil, "", err
 	}
 
-	// Unmarshal choices
+	// Unmarshal choices. Don't silently swallow unmarshal errors
+	// here — a malformed choices array means the response shape is
+	// wrong and we should bubble that up (PR1-robustness).
 	var choices []map[string]any
 	if rawChoices, ok := raw["choices"]; ok {
-		json.Unmarshal(rawChoices, &choices)
+		if err := json.Unmarshal(rawChoices, &choices); err != nil {
+			if a.logger != nil {
+				a.logger.Debug("OPENAI", fmt.Sprintf("choices unmarshal error: %v", err))
+			}
+			return nil, "", fmt.Errorf("unmarshal choices: %w", err)
+		}
 	}
 
 	var content string
@@ -214,7 +312,7 @@ func (a *OpenAIAdapter) Stream(ctx context.Context, messages []Message, tools []
 		a.logger.Debug("OPENAI", fmt.Sprintf("CreateChatCompletionStream model=%s tools=%d", a.model, len(tools)))
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.client.Do(req)
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Debug("OPENAI", fmt.Sprintf("stream error: %v", err))

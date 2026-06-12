@@ -43,7 +43,7 @@ func (s *Skill) Execute(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 	if cmd == "" {
-		return "", nil
+		return "", fmt.Errorf("empty command")
 	}
 
 	shell, shellArgs := getShell()
