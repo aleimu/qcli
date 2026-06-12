@@ -8,6 +8,7 @@ import (
 
 	"github.com/example/qcli/internal/llm"
 	"github.com/example/qcli/internal/logging"
+	memorypkg "github.com/example/qcli/internal/memory"
 	"github.com/example/qcli/internal/skill"
 )
 
@@ -46,6 +47,11 @@ type Loop struct {
 	// LLM's context window limit and the model will start losing track
 	// of the conversation).
 	MaxHistoryMessages int
+
+	// memory is the in-process fact store. Wired by main at startup
+	// (after Load); nil-safe so unit tests that build a Loop directly
+	// do not need to set it.
+	memory *memorypkg.Manager
 }
 
 // NewLoop creates an Agent Loop.
@@ -84,6 +90,22 @@ func (l *Loop) IsStreaming() bool {
 // previous bundle; there is no merge.
 func (l *Loop) SetSystemMessages(messages []llm.Message) {
 	l.systemMessages = messages
+}
+
+// SetMemory wires the persistent fact store. Called once at
+// startup (in cli/root.go) after the JSONL files have been
+// loaded. Pass nil to disable memory for the rest of the session
+// (useful for tests that want to keep the loop pure).
+func (l *Loop) SetMemory(m *memorypkg.Manager) {
+	l.memory = m
+}
+
+// Memory returns the fact store, or nil if SetMemory was never
+// called. The memory skill uses this to look up the manager
+// without going through the registry (which would be a circular
+// dependency: registry -> skill -> memory -> manager).
+func (l *Loop) Memory() *memorypkg.Manager {
+	return l.memory
 }
 
 // hasPriorToolResult reports whether the conversation history already

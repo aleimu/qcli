@@ -802,3 +802,89 @@ $ ./qcli.exe -provider mock -debug -chat "hi"
 ---
 
 *本文件由 AI 助手在项目暂停时自动生成,用于下次开工快速恢复上下文。*
+
+---
+
+# v1.0-alpha (PR1): internal/memory + memory skill
+
+> 日期: 2026-06-12
+> 范围: 实施 `doc/CONTEXT_MEMORY_PLAN.md` 第 4 章
+> 状态: ✅ 完成,全测试通过 (24 新用例, 0 回归)
+
+## 交付物
+
+| 文件 | 行数 | 用途 |
+|---|---|---|
+| `internal/memory/memory.go` | 220 | Entry 类型 + WorkingMemory + LongTermMemory + 公共方法 (Recall/Forget/Search/ListAll) |
+| `internal/memory/storage.go` | 200 | JSONL Load/Save/AppendEntry 原子化 (temp file + fsync + rename) + Manager facade |
+| `internal/memory/paths.go` | 50 | `~` 扩展 (用户级) + cwd 解析 (项目级) |
+| `internal/memory/memory_test.go` | 300 | 16 用例: CRUD/持久化/并发/损坏跳过/项目覆盖用户/路径解析 |
+| `internal/memory/integration_test.go` | 175 | 1 端到端用例: tool_call → memory skill → JSONL 落盘 → 重启 reload |
+| `internal/skill/memory/skill.go` | 290 | 5 动作 (remember/recall/forget/search/list) + LLM 面向 schema |
+| `internal/skill/memory/skill_test.go` | 220 | 7 用例: 全部 5 动作 + 验证错误 + nil manager + schema |
+| `internal/agent/loop.go` | +25 | 加 `SetMemory` / `Memory` 方法 (零侵入) |
+| `internal/config/config.go` | +30 | 加 `MemoryConfig` 节 (user_path / project_path / auto_load / auto_save) |
+| `internal/cli/root.go` | +90 | 加 `installMemory` 函数, 启动加载 + 退出 flush + 注册 skill |
+| `config.example.yaml` | +10 | 加 `memory:` 配置示例 |
+
+总计 ~1600 行新代码 + 24 个测试用例。
+
+## 关键设计决策 (与原 plan 的差异)
+
+1. **AutoLoad/AutoSave 用 bool 而非 *bool**: Go 零值是 false,无法区分"用户没配"和"用户配了 false"。v1.0 简化:零值即默认 (true),如果想关掉得用 *bool。已记在 doc 备注里,v1.1 再细化。
+2. **AppendEntry 立即 fsync, Save 在 forget/shutdown**: append 走单行 write(不重写整文件,适合高频 remember),save 走整文件重写(forget 之后用,以及启动时清理上次 crash 留下的无效 append)。
+3. **Manager 是 facade,不是 Working/LongTerm 直接暴露**: Loop 只跟 Manager 打交道,实现 "project 覆盖 user" 规则集中在一处。
+4. **skill 写盘走 AppendEntry 而非 Save**: 单条 write 远比重写 1000 行快,且 fsync 保证持久。
+5. **skill 删盘走 LongTermMemory.Forget** (新加的公共方法): Skill 不直访 entries/mu 字段,封装在 LongTermMemory 里。
+
+## 关键测试
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestWorking_RememberRecallForget` | 基本 CRUD |
+| `TestWorking_Remember_RejectsBadKey` | 5 种坏 key (空/空格/tab/换行/超长) |
+| `TestWorking_Remember_OverwritePreservesCreated` | 覆盖时 Created 不动,Updated 更新 |
+| `TestWorking_Search` | substring + tag 过滤 + 组合 |
+| `TestWorking_Remember_Concurrent` | 200 goroutine 并发写,size=1 |
+| `TestWorking_NilSafe` | nil receiver 不 panic |
+| `TestLongTerm_SaveLoadRoundtrip` | 持久化 roundtrip |
+| `TestLongTerm_Load_SkipsMalformedLines` | 一行损坏不连累其他 |
+| `TestLongTerm_Save_RemovesDeletedKeys` | Forget 后 Save 真正删盘 |
+| `TestLongTerm_Load_MissingFile_OK` | 首次运行不报错 |
+| `TestLongTerm_Save_CreatesParentDir` | 自动建 .qcli/ 目录 |
+| `TestResolveUserPath` / `TestResolveProjectPath` | 路径解析 |
+| `TestManager_SeedFromLongTerm_ProjectOverridesUser` | 冲突解决 |
+| `TestManager_FlushAtShutdown_HandlesNilLayers` | nil layer 不 panic |
+| `TestSkill_Execute_*` (7) | skill 5 动作 + 验证 |
+| `TestEndToEnd_ToolCallToMemoryPersistence` | 全链路: tool_call → skill → JSONL → reload |
+
+## 用户视角
+
+配置:
+```yaml
+# config.yaml
+memory:
+  user_path: "~/.qcli/memory.jsonl"
+  project_path: ".qcli/memory.jsonl"
+  auto_load: true
+  auto_save: true
+```
+
+LLM 现在能用 5 个新工具:
+- `memory.remember` — 写一条事实 (key/value/tags)
+- `memory.recall` — 按 key 查
+- `memory.forget` — 删除一条
+- `memory.search` — 子串/tag 过滤
+- `memory.list` — 列出所有 key (限 50)
+
+兑现用户原话:
+> "上下文和记忆的处理是agent的关键功能"
+
+## 下一步 (PR2)
+
+按 `doc/CONTEXT_MEMORY_PLAN.md` 第 5 章,实施:
+- `internal/agent/subagent` 包 (同步子 agent)
+- `task` skill (LLM 委派)
+- 内置 profile: `researcher` / `coder`
+- 预期 +10 用例
+

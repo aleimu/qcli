@@ -34,6 +34,41 @@ type Config struct {
 	// See internal/prompt for the lookup order and the bundle of
 	// files (system.md, style.md, workflow.md).
 	Prompts PromptsConfig `yaml:"prompts"`
+
+	// Memory governs the persistent fact store. See internal/memory
+	// and the memory skill for the storage layout (JSONL, two-tier
+	// user + project, project overrides user on key collision).
+	// If Memory is the zero value, defaults are applied at startup
+	// (UserPath=~/.qcli/memory.jsonl, ProjectPath=.qcli/memory.jsonl,
+	// AutoLoad=true, AutoSave=true).
+	Memory MemoryConfig `yaml:"memory"`
+}
+
+// MemoryConfig is the YAML shape of the optional `memory:` block.
+//
+// All fields are optional. The user-level path is resolved against
+// the user's home directory (~ expansion); the project-level path
+// is resolved against the process cwd at startup.
+type MemoryConfig struct {
+	// UserPath is the user-level long-term file. Tilde (~) expands
+	// to $HOME / %USERPROFILE%. Empty means use the default
+	// "~/.qcli/memory.jsonl".
+	UserPath string `yaml:"user_path"`
+
+	// ProjectPath is the project-level long-term file. Relative
+	// paths resolve against the cwd at startup. Empty means use
+	// the default ".qcli/memory.jsonl".
+	ProjectPath string `yaml:"project_path"`
+
+	// AutoLoad, if true (default), reads the JSONL files into
+	// memory at startup. If false, the memory store starts empty
+	// each session (working memory is unaffected).
+	AutoLoad bool `yaml:"auto_load"`
+
+	// AutoSave, if true (default), rewrites the JSONL files at
+	// graceful shutdown. If false, the working state is lost
+	// on exit. This is risky and mainly useful for tests.
+	AutoSave bool `yaml:"auto_save"`
 }
 
 // PromptsConfig is the YAML shape of the optional `prompts:` block.

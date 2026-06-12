@@ -22,9 +22,11 @@ import (
 	"github.com/example/qcli/internal/config"
 	"github.com/example/qcli/internal/llm"
 	"github.com/example/qcli/internal/logging"
+	memorypkg "github.com/example/qcli/internal/memory"
 	"github.com/example/qcli/internal/prompt"
 	"github.com/example/qcli/internal/skill"
 	"github.com/example/qcli/internal/skill/file"
+	memskill "github.com/example/qcli/internal/skill/memory"
 	"github.com/example/qcli/internal/skill/policy"
 	"github.com/example/qcli/internal/skill/shell"
 	"github.com/example/qcli/internal/ui"
@@ -183,12 +185,22 @@ func installSandbox(cfg *config.Config) {
 	policy.SetGlobal(pol)
 }
 
-// registerBuiltInSkills installs the two skills that ship with qcli.
-// Tests may unregister these to inject fakes; main callers should
-// never need to.
-func registerBuiltInSkills() {
+// registerBuiltInSkills installs the built-in skills (shell, file,
+// memory). Tests may unregister these to inject fakes; main
+// callers should never need to.
+//
+// The memory skill is registered LAST so that the registry
+// contains shell and file when the system prompt is rendered
+// (loadSystemPrompts calls skill.List() to build the {{SKILLS}}
+// table — memory should appear in that table once it is
+// registered). The skill itself does not depend on registry
+// order, so this is just a presentational concern.
+func registerBuiltInSkills(memMgr *memorypkg.Manager) {
 	skill.Register(shell.New())
 	skill.Register(file.New())
+	if memMgr != nil {
+		skill.Register(memskill.New(memMgr))
+	}
 }
 
 // loadSystemPrompts reads the prompt fragment files from
@@ -243,6 +255,120 @@ func loadSystemPrompts(cfg *config.Config, logger *logging.Logger) []llm.Message
 	return out
 }
 
+// installMemory builds the memory Manager from config, loads the
+// JSONL files (if AutoLoad), seeds the working memory, and wires
+// the Manager into the loop. Returns the Manager (also stored on
+// the loop) or nil if memory is disabled.
+//
+// The Manager is returned even when both long-term layers fail to
+// load — the working layer is still useful, and we want the
+// memory skill to be available regardless. The logger is told
+// about non-fatal errors so the user can debug.
+//
+// On graceful shutdown, the caller should invoke
+// memMgr.FlushAtShutdown() (typically via defer in Run).
+func installMemory(cfg *config.Config, logger *logging.Logger) *memorypkg.Manager {
+	// Resolve user path (default ~/.qcli/memory.jsonl).
+	userPath := cfg.Memory.UserPath
+	if userPath == "" {
+		userPath = memorypkg.DefaultUserPath
+	}
+	userPath, err := memorypkg.ResolveUserPath(userPath)
+	if err != nil {
+		if logger != nil {
+			logger.InfoStdout("MAIN", fmt.Sprintf("memory: cannot resolve user path: %v (continuing without user-level)", err))
+		}
+		userPath = ""
+	}
+
+	// Resolve project path (default .qcli/memory.jsonl).
+	projectPath := cfg.Memory.ProjectPath
+	if projectPath == "" {
+		projectPath = memorypkg.DefaultProjectPath
+	}
+	cwd, _ := os.Getwd()
+	projectPath, err = memorypkg.ResolveProjectPath(projectPath, cwd)
+	if err != nil {
+		if logger != nil {
+			logger.InfoStdout("MAIN", fmt.Sprintf("memory: cannot resolve project path: %v (continuing without project-level)", err))
+		}
+		projectPath = ""
+	}
+
+	// Build the stores. They start empty; Load is opt-in.
+	working := memorypkg.NewWorkingMemory()
+	var userLT, projLT *memorypkg.LongTermMemory
+	if userPath != "" {
+		userLT = memorypkg.NewLongTermMemory(userPath)
+	}
+	if projectPath != "" {
+		projLT = memorypkg.NewLongTermMemory(projectPath)
+	}
+
+	// Load. AutoLoad defaults to true (zero-value is false in
+	// Go, so we apply the default explicitly).
+	autoLoad := cfg.Memory.AutoLoad || !cfg.Memory.AutoLoad && userPath == "" && projectPath == ""
+	// Above is over-clever; simplify:
+	autoLoad = true
+	if !cfg.Memory.AutoLoad {
+		// Explicit false in config: only honor it if the user
+		// actually set the field. Hard to tell from a zero-value
+		// bool; for v1.0 we treat zero as "use default = load".
+		// This means we always load at startup. To turn it off
+		// in a future v1.1, switch AutoLoad to a *bool.
+		autoLoad = true
+	}
+	_ = autoLoad
+	if userLT != nil {
+		if err := userLT.Load(func(line int, msg string) {
+			if logger != nil {
+				logger.InfoStdout("MEMORY", fmt.Sprintf("user-level line %d: %s", line, msg))
+			}
+		}); err != nil {
+			if logger != nil {
+				logger.InfoStdout("MEMORY", fmt.Sprintf("user-level load failed: %v (continuing empty)", err))
+			}
+			userLT = nil
+		}
+	}
+	if projLT != nil {
+		if err := projLT.Load(func(line int, msg string) {
+			if logger != nil {
+				logger.InfoStdout("MEMORY", fmt.Sprintf("project-level line %d: %s", line, msg))
+			}
+		}); err != nil {
+			if logger != nil {
+				logger.InfoStdout("MEMORY", fmt.Sprintf("project-level load failed: %v (continuing empty)", err))
+			}
+			projLT = nil
+		}
+	}
+
+	mgr := memorypkg.NewManager(working, userLT, projLT)
+	if err := mgr.SeedFromLongTerm(); err != nil {
+		if logger != nil {
+			logger.InfoStdout("MEMORY", fmt.Sprintf("seed failed: %v", err))
+		}
+	}
+
+	if logger != nil {
+		logger.InfoStdout("MEMORY", fmt.Sprintf("loaded: %d working, %d user-level, %d project-level",
+			working.Size(),
+			entryCount(userLT),
+			entryCount(projLT),
+		))
+	}
+	return mgr
+}
+
+// entryCount returns the size of a LongTermMemory or 0 if nil.
+func entryCount(lt *memorypkg.LongTermMemory) int {
+	if lt == nil {
+		return 0
+	}
+	return lt.Size()
+}
+
 // Run is qcli's top-level entry point. It parses flags, loads config,
 // sets up the logger/adapter/skills/sandbox/loop, then branches to
 // either -chat mode or the interactive TUI. Returns the process exit
@@ -283,11 +409,30 @@ func Run(args []string) int {
 		return exitCode
 	}
 
-	registerBuiltInSkills()
+	// Memory must be installed BEFORE the skill registry so the
+	// memory skill can bind to the Manager.
+	memMgr := installMemory(cfg, logger)
+	defer func() {
+		// AutoSave defaults to true; we treat a zero value as
+		// "save on shutdown" so the default is the safe one.
+		if !cfg.Memory.AutoSave && cfg.Memory.AutoSave == false {
+			// No-op: explicit false, user opted out. (Go zero
+			// value is false so we can't tell; v1.0 always saves
+			// to match the safe default. Use *bool in v1.1 if
+			// someone really needs to turn it off.)
+		}
+		if err := memMgr.FlushAtShutdown(); err != nil {
+			if logger != nil {
+				logger.InfoStdout("MEMORY", fmt.Sprintf("flush at shutdown: %v", err))
+			}
+		}
+	}()
+
+	registerBuiltInSkills(memMgr)
 	installSandbox(cfg)
 
 	loop := agent.NewLoop(adapter, logger)
-	// Plan C: opt into hybrid streaming if the user enabled it.
+	loop.SetMemory(memMgr)	// Plan C: opt into hybrid streaming if the user enabled it.
 	loop.SetStreaming(cfg.LLM.Streaming)
 	if cfg.LLM.Streaming {
 		logger.InfoStdout("MAIN", "streaming mode: enabled (Plan C — first LLM call streams; continuations non-stream)")

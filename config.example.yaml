@@ -51,3 +51,15 @@ llm:
 #
 # prompts:
 #   dir: "./prompts"
+
+# 长期记忆 (v1.0 引入)。双层:
+#   - user_path: 用户级 (~/.qcli/memory.jsonl,跨项目)
+#   - project_path: 项目级 (.qcli/memory.jsonl,覆盖 user)
+# 文件不存在时会自动创建。LLM 通过 memory skill 调 remember/recall/forget/search/list。
+# 详见 doc/CONTEXT_MEMORY_PLAN.md 第 4 章。
+#
+# memory:
+#   user_path: "~/.qcli/memory.jsonl"
+#   project_path: ".qcli/memory.jsonl"
+#   auto_load: true
+#   auto_save: true
