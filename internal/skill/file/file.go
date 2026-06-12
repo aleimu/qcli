@@ -95,36 +95,29 @@ func (s *Skill) Execute(ctx context.Context, input string) (string, error) {
 
 // ToolSchema returns the OpenAI function-calling schema for the file skill.
 func (s *Skill) ToolSchema() llm.ToolDefinition {
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Parameters  any    `json:"parameters"`
-		}{
-			Name:        "file",
-			Description: "Read or write files on the local filesystem. Use slash-separated paths relative to the current working directory.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"operation": map[string]any{
-						"type":        "string",
-						"description": "The file operation: 'read' (get contents) or 'write' (create/overwrite)",
-						"enum":        []string{"read", "write"},
-					},
-					"path": map[string]any{
-						"type":        "string",
-						"description": "File path (absolute or relative to current directory)",
-					},
-					"content": map[string]any{
-						"type":        "string",
-						"description": "File content to write (required for 'write' operation)",
-					},
+	return llm.NewFunctionTool(
+		"file",
+		"Read or write files on the local filesystem. Use slash-separated paths relative to the current working directory.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"operation": map[string]any{
+					"type":        "string",
+					"description": "The file operation: 'read' (get contents) or 'write' (create/overwrite)",
+					"enum":        []string{"read", "write"},
 				},
-				"required": []string{"operation", "path"},
+				"path": map[string]any{
+					"type":        "string",
+					"description": "File path (absolute or relative to current directory)",
+				},
+				"content": map[string]any{
+					"type":        "string",
+					"description": "File content to write (required for 'write' operation)",
+				},
 			},
+			"required": []string{"operation", "path"},
 		},
-	}
+	)
 }
 
 // ParseInput parses JSON input.

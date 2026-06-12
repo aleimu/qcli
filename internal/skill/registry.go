@@ -36,10 +36,17 @@ func GetSchemas() []llm.ToolDefinition {
 	return globalRegistry.GetSchemas()
 }
 
-// Register registers a skill.
+// Register registers a skill. Panics if a skill with the same name is
+// already registered — duplicate names almost always indicate a
+// programming error (e.g. init() called twice, a skill file imported in
+// two places) and silently overwriting would mask the bug. Tests that
+// need to swap skills should use Unregister first.
 func (r *Registry) Register(s Skill) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, exists := r.skills[s.Name()]; exists {
+		panic(fmt.Sprintf("skill %q already registered", s.Name()))
+	}
 	r.skills[s.Name()] = s
 }
 

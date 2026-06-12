@@ -128,22 +128,11 @@ func (s *echoSkill) Execute(_ context.Context, input string) (string, error) {
 	return "echo:" + input, nil
 }
 func (s *echoSkill) ToolSchema() llm.ToolDefinition {
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Parameters  any    `json:"parameters"`
-		}{
-			Name:        "echo",
-			Description: "Echoes input back",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"msg": map[string]any{"type": "string"}},
-				"required":   []string{"msg"},
-			},
-		},
-	}
+	return llm.NewFunctionTool("echo", "Echoes input back", map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"msg": map[string]any{"type": "string"}},
+		"required":   []string{"msg"},
+	})
 }
 
 func makeEchoCall(id, arg string) llm.ToolCall {
@@ -273,10 +262,10 @@ func (s *errorSkill) Execute(_ context.Context, _ string) (string, error) {
 	return "deliberate error: kaboom", fmt.Errorf("kaboom")
 }
 func (s *errorSkill) ToolSchema() llm.ToolDefinition {
-	var tc llm.ToolDefinition
-	tc.Type = "function"
-	tc.Function.Name = "echo"
-	return tc
+	return llm.NewFunctionTool("echo", "always errors", map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"msg": map[string]any{"type": "string"}},
+	})
 }
 
 // Tool-call-with-bad-name falls through to "skill not found" path.

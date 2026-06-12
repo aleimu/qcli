@@ -101,22 +101,12 @@ func TestOpenAI_NonStreaming_WithToolCall(t *testing.T) {
 
 	a := NewOpenAIAdapter("k", "m", srv.URL, nil)
 	calls, content, err := a.NonStreaming(context.Background(), nil, []ToolDefinition{
-		{
-			Type: "function",
-			Function: struct {
-				Name        string `json:"name"`
-				Description string `json:"description"`
-				Parameters  any    `json:"parameters"`
-			}{
-				Name: "shell",
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"command": map[string]any{"type": "string"},
-					},
-				},
+		NewFunctionTool("shell", "", map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{"type": "string"},
 			},
-		},
+		}),
 	})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)

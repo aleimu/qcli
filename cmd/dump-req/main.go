@@ -64,27 +64,20 @@ func main() {
 
 	// Build the schema list (the same way agent.Loop does).
 	tools := []llm.ToolDefinition{
-		{
-			Type: "function",
-			Function: struct {
-				Name        string `json:"name"`
-				Description string `json:"description"`
-				Parameters  any    `json:"parameters"`
-			}{
-				Name:        "shell",
-				Description: "Execute a shell command on the local system. Use the powershell syntax appropriate for the current OS (Windows).",
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"command": map[string]any{
-							"type":        "string",
-							"description": "The shell command to execute",
-						},
+		llm.NewFunctionTool(
+			"shell",
+			"Execute a shell command on the local system. Use the powershell syntax appropriate for the current OS (Windows).",
+			map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{
+						"type":        "string",
+						"description": "The shell command to execute",
 					},
-					"required": []string{"command"},
 				},
+				"required": []string{"command"},
 			},
-		},
+		),
 	}
 
 	// ---- Turn 1: user asks for tool use ----

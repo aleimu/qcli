@@ -2,13 +2,34 @@ package llm
 
 // ToolDefinition is the OpenAI function-calling schema for a Skill.
 // It is registered with the LLM so the model knows what tools are available.
+//
+// Use NewFunctionTool to construct one — that single entry point keeps the
+// wire format (type="function", nested function.{name,description,parameters})
+// consistent across every site. Defining the struct inline (with the
+// anonymous nested struct literal) is intentionally awkward to discourage.
 type ToolDefinition struct {
 	Type     string `json:"type"`
 	Function struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		Parameters  any             `json:"parameters"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Parameters  any    `json:"parameters"`
 	} `json:"function"`
+}
+
+// NewFunctionTool builds a ToolDefinition of type "function" with the
+// given name, description, and JSON-schema parameters (typically a
+// map[string]any describing "type":"object" and its "properties").
+//
+// This is the canonical constructor — call sites should not need to
+// repeat the nested struct literal. PR2 of doc/PLAN.md introduces this
+// helper specifically to eliminate seven copy-pasted literals.
+func NewFunctionTool(name, description string, parameters any) ToolDefinition {
+	var td ToolDefinition
+	td.Type = "function"
+	td.Function.Name = name
+	td.Function.Description = description
+	td.Function.Parameters = parameters
+	return td
 }
 
 // ToolCall represents a tool invocation requested by the LLM.

@@ -1,8 +1,8 @@
 # qcli 项目进度总结
 
-> 文档版本：v0.7
-> 更新日期：2026-06-11
-> 状态：**非交互式 `-chat` 模式完成**：单次 turn 跑完退出 stdout，支持流式，可用作冒烟测试；测试 34 用例全过
+> 文档版本：v0.8
+> 更新日期：2026-06-12
+> 状态：**PR2 重构 + 测试覆盖完成**：`internal/cli` 拆 main.go；6 个零测试包全部补齐；58 用例全过
 
 ---
 
@@ -506,6 +506,129 @@ a.logger.Debug("OPENAI", fmt.Sprintf("NonStreaming response body: %s", string(fu
 3. 跑一个带 tool_call 的 case，看完整 500 响应
 4. 对比 OpenAI 官方 function calling spec（https://platform.openai.com/docs/guides/function-calling）
 5. 从请求体的 message 数组结构开始查
+
+---
+
+## 11. PR2 落地：重构 + 测试覆盖（v0.8，本轮）
+
+**目标**：消除代码重复，把测试覆盖的 6 个 0-测试包补齐。**纯结构改动**，对外部行为零影响。
+
+### 11.1 `NewFunctionTool` 构造器（消 7 处嵌套 struct 复制）
+
+**之前** `internal/llm/types.go` 把 wire-format 细节（`type=function`、嵌套 `function.{name,description,parameters}`）暴露给所有调用方，每个构造点都要重复一遍 7 行匿名 struct 文字：
+
+```go
+return llm.ToolDefinition{
+    Type: "function",
+    Function: struct {
+        Name        string `json:"name"`
+        Description string `json:"description"`
+        Parameters  any    `json:"parameters"`
+    }{...},
+}
+```
+
+**之后** 加 `func NewFunctionTool(name, desc string, params any) ToolDefinition` 工厂。6 个真实构造点（**实际只有 6 处，不是 PLAN 估的 7 处** — `openai.go` / `mock.go` 的是接收 `[]ToolDefinition` 参数，不是构造点）已全部替换：
+- `internal/skill/file/file.go:97`
+- `internal/skill/shell/shell.go:96`
+- `internal/agent/loop_test.go` 的 `echoSkill` / `errorSkill`
+- `internal/llm/openai_test.go` 测试夹具
+- `cmd/dump-req/main.go:66`
+
+**好处**：
+- 任何对 OpenAI 协议字段名的改动（比如未来加 `strict` 字段）只改一处
+- ToolSchema 描述变成"一个函数调用"而不是"一个 7 行匿名结构体"
+- 编译错误时 Go 提示行号直接指向工厂调用，而不是淹没在匿名 struct 里
+
+### 11.2 `internal/cli` 包：把 268 行的 main.go 拆成 14 + 86 + 250
+
+**之前** `cmd/qcli/main.go` 是一个 god function：flag 定义、config 加载、logger 初始化、provider switch、skill 注册、policy 安装、chat mode、TUI 启动全混在一起。
+
+**之后**：
+
+| 文件 | 行数 | 内容 |
+|---|---|---|
+| `cmd/qcli/main.go` | **14 行** | `func main() { os.Exit(cli.Run(os.Args[1:])) }` |
+| `internal/cli/root.go` | 250 行 | `Run()` 编排 + 5 个 helper |
+| `internal/cli/chat.go` | 86 行 | `RunChatMode()` + `truncateForLog` |
+
+**root.go 内的 7 个函数**（每个 ≤ 50 行）：
+
+```
+parseFlags(args)        → 私有 FlagSet，flag.ContinueOnError，测试可传合成参数
+setupLogger(cfg)        → 解析 log_level、初始化文件日志
+buildAdapter(cfg, l)    → provider switch: openai / anthropic / mock
+installSandbox(cfg)     → 配置文件无 sandbox: 块时落回 default denylist
+registerBuiltInSkills() → shell + file
+Run(args)               → 把上面 5 个串起来
+```
+
+**chat.go**：
+
+```
+RunChatMode(ctx, loop, l, msg, override) int  → 单 turn，bufio.Writer + 每 chunk Flush
+truncateForLog(s, max)  → 调试日志里裁剪长 prompt
+```
+
+PLAN 目标 root.go ~150 行、main.go < 60 行 — **main 14 行达成**，root 250 行略超目标（多出来的 100 行主要是 buildAdapter 5 个 case × ~15 行 + 详尽 doc comments）。可接受 trade-off：原来一个 268 行 monolith 现在是 7 个 ≤ 50 行的纯函数。
+
+### 11.3 6 个 0-测试包补齐
+
+PR2 在 PR1 35 用例基础上新增 **23 用例**，总 **58 用例全过**：
+
+| 包 | PR1 后 | PR2 后 | 新增 | 文件 |
+|---|---|---|---|---|
+| `internal/config` | 4 | **5** | +1 (`TestApplyFlags_OnlySetWins`) | `config_test.go` |
+| `internal/logging` | 0 | **2** | +2 | `logger_test.go` (新) |
+| `internal/skill` (registry) | 0 | **2** | +2 | `registry_test.go` (新) |
+| `internal/skill/file` | 0 | **3** | +3 | `file_test.go` (新) |
+| `internal/skill/shell` | 0 | **2** | +2 | `shell_test.go` (新) |
+| `internal/ui` | 0 | **3** | +3 | `esc_test.go` (新) |
+
+**关键改动**：
+
+- `internal/skill/registry.go` 的 `Register` 改成**重复名 panic**（之前是 silently overwrite），更防御，PR2 测试 `TestRegister_DuplicateName_Panics` 锁定行为。生产路径不受影响（`cmd/qcli/main.go` 注册的 shell + file 名字不冲突）。
+- `internal/logging/logger.go` 加 `Close()` 方法 — 测试需要释放文件句柄让 `t.TempDir()` 清理不掉链。
+- `internal/skill/file/file_test.go` 的 `TestExecute_WriteBlockedBySandbox` 用 `*.locked` 作为沙箱拒绝 sentinel（OS-agnostic，比 `/etc` / `C:\Windows` 健壮）。
+
+### 11.4 覆盖率（PR2 验收目标）
+
+**核心包（PLAN 要求 ≥ 70%）**：
+
+| 包 | 覆盖率 |
+|---|---|
+| `internal/agent` | **81.7%** |
+| `internal/llm` | **79.4%** |
+| `internal/skill/policy` | **89.7%** |
+
+**整体粗算**（按包算术平均）：~64%，远高于 PLAN 50% 目标。
+
+**`internal/ui` 18.6% 看起来低**，但 TUI 大部分代码（彩色渲染、光标移动）不可单元测试；`esc_test.go` 已经覆盖了 ESC 处理逻辑。**`logging` 50.8%**：新加 2 用例覆盖了 `log()` 加锁路径和 InitFileLog 两种模式，但 `InfoStdout` / `StreamWrite` 走 stdout 不易测。
+
+### 11.5 Plan vs 实际差异
+
+| 差异 | 处理 |
+|---|---|
+| PLAN 估 "7 处嵌套 struct"，实际 6 处 | doc 中说明：`openai.go`/`mock.go` 接收的是参数而非构造点 |
+| PLAN 估 `root.go` ~150 行，实际 250 行 | 接受 trade-off：7 个 ≤ 50 行的 helper 比 1 个 150 行的函数更易读 |
+| PLAN 估 49 测试，实际 58 测试 | 拆 logger/file/shell/esc 时多加了边界 case（如 `logging.Close`、file JSON 多种 malformed、esc Windows 行为） |
+| PLAN 估 `TestRegister_DuplicateName_Panics` 但代码当时是 overwrite | 改 `Register` 为 panic-on-duplicate（更防御），再写测试锁定 |
+
+### 11.6 Smoke 验证
+
+```bash
+$ ./qcli.exe -provider mock -chat "hi"
+[INFO ] streaming mode: enabled (Plan C — first LLM call streams; continuations non-stream)
+[#1] This is a mock response from mock-llm. How can I help you?
+
+$ ./qcli.exe -help
+Usage of qcli:
+  -api-key string
+        API key (default: from config.yaml or OPENAI_API_KEY env)
+  ...
+```
+
+二进制能跑、Plan C 开关生效、-help 正常输出。
 
 ---
 

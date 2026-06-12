@@ -74,6 +74,27 @@ func (l *Logger) FilePath() string {
 	return l.filePath
 }
 
+// Close releases the log file handle. Safe to call when no file is open.
+// After Close, the logger is still usable (e.g. stdout-only mode) but
+// file writes will silently no-op until InitFileLog is called again.
+//
+// Intended for tests and graceful shutdown; not required for normal use
+// (the OS reclaims handles on process exit).
+func (l *Logger) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return nil
+	}
+	err := l.file.Close()
+	l.file = nil
+	l.filePath = ""
+	return err
+}
+
 func (l *Logger) log(level Level, source, content string) {
 	if l == nil {
 		return

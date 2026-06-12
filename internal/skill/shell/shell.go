@@ -95,27 +95,20 @@ func getShell() (string, []string) {
 // ToolSchema returns the OpenAI function-calling schema for the shell skill.
 func (s *Skill) ToolSchema() llm.ToolDefinition {
 	shell, _ := getShell()
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Parameters  any    `json:"parameters"`
-		}{
-			Name:        "shell",
-			Description: fmt.Sprintf("Execute a shell command on the local system. Use the %s syntax appropriate for the current OS.", shell),
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"command": map[string]any{
-						"type":        "string",
-						"description": "The shell command to execute",
-					},
+	return llm.NewFunctionTool(
+		"shell",
+		fmt.Sprintf("Execute a shell command on the local system. Use the %s syntax appropriate for the current OS.", shell),
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{
+					"type":        "string",
+					"description": "The shell command to execute",
 				},
-				"required": []string{"command"},
 			},
+			"required": []string{"command"},
 		},
-	}
+	)
 }
 
 // BuildInput creates JSON input from a command.

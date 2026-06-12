@@ -350,3 +350,7 @@ wire 格式测试（`TestOpenAI_NonStreaming_NestedToolCall_WireFormat`）跑一
 ## 许可
 
 MIT。
+
+## 参考
+
+- https://tonybai.com/2026/01/08/how-claude-code-works/

@@ -1,0 +1,250 @@
+// Package cli assembles qcli's binary entry point from small, focused
+// helpers. The old cmd/qcli/main.go was a 268-line god-function; PR2 of
+// doc/PLAN.md splits it so each piece (flag parsing, logger setup,
+// adapter construction, sandbox install, chat-mode orchestration) is a
+// self-contained function that can be reasoned about — and tested — in
+// isolation.
+//
+// The only exported entry point is Run(args []string) int. It returns
+// the process exit code so cmd/qcli/main.go can pass it straight to
+// os.Exit without leaking this package's internals.
+package cli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/example/qcli/internal/agent"
+	"github.com/example/qcli/internal/config"
+	"github.com/example/qcli/internal/llm"
+	"github.com/example/qcli/internal/logging"
+	"github.com/example/qcli/internal/skill"
+	"github.com/example/qcli/internal/skill/file"
+	"github.com/example/qcli/internal/skill/policy"
+	"github.com/example/qcli/internal/skill/shell"
+	"github.com/example/qcli/internal/ui"
+)
+
+// flagValues holds the parsed CLI flags. Keeping these in a struct (vs.
+// a bunch of bare *string/*bool in main) makes the helpers easier to
+// pass around and easier to test with synthetic flag sets.
+//
+// The fields are pointers because Config.ApplyFlags takes *string/*bool;
+// storing *string directly (the natural FlagSet output) avoids an extra
+// dereference at every call site.
+type flagValues struct {
+	provider          *string
+	model             *string
+	baseURL           *string
+	apiKey            *string
+	debug             *bool
+	logFile           *string
+	configPath        *string
+	chatMessage       *string
+	streamingOverride *bool
+}
+
+// parseFlags builds a fresh FlagSet from args, applies it, and returns
+// the parsed values. Using a private FlagSet (not the package-global
+// flag.CommandLine) means tests can call parseFlags with synthetic
+// argument lists without polluting the global state.
+func parseFlags(args []string) (*flagValues, error) {
+	fs := flag.NewFlagSet("qcli", flag.ContinueOnError)
+
+	fv := &flagValues{}
+	fv.provider = fs.String("provider", "", "LLM provider: openai, anthropic, mock (default: from config.yaml)")
+	fv.model = fs.String("model", "", "model name (default: from config.yaml)")
+	fv.baseURL = fs.String("base-url", "", "API base URL for OpenAI-compatible endpoints (default: from config.yaml)")
+	fv.apiKey = fs.String("api-key", "", "API key (default: from config.yaml or OPENAI_API_KEY env)")
+	fv.debug = fs.Bool("debug", false, "enable debug logging")
+	fv.logFile = fs.String("log-file", "", "path to log file (default: from config.yaml, or app.log if not set)")
+	fv.configPath = fs.String("config", "config.yaml", "path to config.yaml")
+	fv.chatMessage = fs.String("chat", "", `non-interactive single message; -chat "<msg>" runs one turn and exits (skips TUI)`)
+	fv.streamingOverride = fs.Bool("streaming", false, "in -chat mode, force-enable Plan C streaming (overrides llm.streaming in config)")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	return fv, nil
+}
+
+// setupLogger creates a logger at INFO level and, if debug is enabled
+// either via flag or config, promotes it to DEBUG. Also opens the log
+// file (if configured) and prints a startup banner.
+func setupLogger(cfg *config.Config) *logging.Logger {
+	logger := logging.New(logging.INFO)
+	if cfg.Debug || strings.ToLower(cfg.LogLevel) == "debug" {
+		logger.SetLevel(logging.DEBUG)
+	}
+	if cfg.LogFile != "" {
+		if err := logger.InitFileLog(cfg.LogFile, cfg.LogAppend); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to open log file %q: %v\n", cfg.LogFile, err)
+		} else {
+			mode := "append"
+			if !cfg.LogAppend {
+				mode = "overwrite"
+			}
+			logger.InfoStdout("MAIN", fmt.Sprintf("logging to file: %s (%s mode) debug=%v", cfg.LogFile, mode, cfg.Debug))
+		}
+	}
+	return logger
+}
+
+// buildAdapter resolves the LLM provider and constructs the matching
+// Adapter. The provider switch handles a few error cases explicitly:
+//   - openai with no API key anywhere (flag / config / env): exit 1
+//   - anthropic: not yet implemented; exit 2 with a clear message
+//   - mock: no credentials needed
+//   - anything else: exit 1
+//
+// The returned exit code is the process exit code the caller should
+// use (0 is not returned here — successful construction just returns
+// (adapter, "", 0)).
+func buildAdapter(cfg *config.Config, logger *logging.Logger) (llm.Adapter, string, int) {
+	switch cfg.Provider {
+	case "openai":
+		apiKey := cfg.APIKey
+		if apiKey == "" {
+			apiKey = cfg.OpenAI.APIKey
+		}
+		if apiKey == "" {
+			apiKey = os.Getenv("OPENAI_API_KEY")
+		}
+		if apiKey == "" {
+			return nil, "error: OPENAI_API_KEY not set (via flag, config, or env)", 1
+		}
+		model := cfg.Model
+		if model == "" {
+			model = cfg.OpenAI.Model
+		}
+		if model == "" {
+			model = "gpt-4o"
+		}
+		baseURL := cfg.BaseURL
+		if baseURL == "" {
+			baseURL = cfg.OpenAI.BaseURL
+		}
+		if baseURL == "" {
+			baseURL = "https://api.openai.com"
+		}
+		if cfg.Debug {
+			logger.Debug("MAIN", fmt.Sprintf("creating OpenAI adapter: model=%q baseURL=%q", model, baseURL))
+		}
+		return llm.NewOpenAIAdapter(apiKey, model, baseURL, logger), "", 0
+
+	case "anthropic":
+		// PR0-safety: Anthropic Messages API uses a different wire
+		// format from OpenAI and we have not implemented it. Reject
+		// explicitly so the user is not silently served a mock.
+		return nil, "error: provider=anthropic is not implemented in this build.\n" +
+			"       The Anthropic Messages API has a different wire format\n" +
+			"       from OpenAI-compatible providers and requires a dedicated\n" +
+			"       adapter (see doc/PLAN.md, future work).\n" +
+			"       Workaround: use an OpenAI-compatible proxy (e.g. Anthropic\n" +
+			"       on OpenRouter) with provider=openai + base_url=<proxy>.",
+			2
+
+	case "mock":
+		model := cfg.Model
+		if model == "" {
+			model = "mock-llm"
+		}
+		return llm.NewMockAdapter(model, logger), "", 0
+
+	default:
+		return nil, fmt.Sprintf("error: unknown provider %q", cfg.Provider), 1
+	}
+}
+
+// installSandbox wires the path policy based on config. If the user
+// set any sandbox: field, use their values verbatim. Otherwise fall
+// back to the built-in default denylist (SSH keys, AWS creds, system
+// dirs) so the file/shell skills never get a free pass.
+func installSandbox(cfg *config.Config) {
+	sandboxConfigured := cfg.Sandbox.BaseDir != "" ||
+		cfg.Sandbox.DenyWrite != nil ||
+		cfg.Sandbox.AllowWrite != nil
+	pol := &policy.PathPolicy{
+		BaseDir:         cfg.Sandbox.BaseDir,
+		DenyWriteGlobs:  cfg.Sandbox.DenyWrite,
+		AllowWriteGlobs: cfg.Sandbox.AllowWrite,
+	}
+	if !sandboxConfigured {
+		pol = &policy.PathPolicy{
+			BaseDir:        cfg.Sandbox.BaseDir,
+			DenyWriteGlobs: append([]string(nil), policy.DefaultDenyWrite...),
+		}
+	}
+	policy.SetGlobal(pol)
+}
+
+// registerBuiltInSkills installs the two skills that ship with qcli.
+// Tests may unregister these to inject fakes; main callers should
+// never need to.
+func registerBuiltInSkills() {
+	skill.Register(shell.New())
+	skill.Register(file.New())
+}
+
+// Run is qcli's top-level entry point. It parses flags, loads config,
+// sets up the logger/adapter/skills/sandbox/loop, then branches to
+// either -chat mode or the interactive TUI. Returns the process exit
+// code (0 on success, 1 on user error, 2 on a known misconfiguration).
+func Run(args []string) int {
+	fv, err := parseFlags(args)
+	if err != nil {
+		// flag.ContinueOnError already printed the error; just exit.
+		return 2
+	}
+
+	// Load config (CLI flags applied on top of env overrides).
+	cfg, err := config.Load(*fv.configPath, nil)
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: failed to load config.yaml: %v\n", err)
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	cfg.ApplyFlags(fv.provider, fv.model, fv.baseURL, fv.apiKey, fv.logFile, fv.debug)
+
+	// Resolve effective provider with sensible default.
+	if cfg.Provider == "" {
+		cfg.Provider = "mock"
+	}
+
+	logger := setupLogger(cfg)
+	if cfg.Debug {
+		logger.Debug("MAIN", fmt.Sprintf("provider=%s model=%s baseURL=%s", cfg.Provider, cfg.Model, cfg.BaseURL))
+	}
+
+	adapter, errMsg, exitCode := buildAdapter(cfg, logger)
+	if errMsg != "" {
+		fmt.Fprintln(os.Stderr, errMsg)
+		if exitCode == 0 {
+			exitCode = 1
+		}
+		return exitCode
+	}
+
+	registerBuiltInSkills()
+	installSandbox(cfg)
+
+	loop := agent.NewLoop(adapter, logger)
+	// Plan C: opt into hybrid streaming if the user enabled it.
+	loop.SetStreaming(cfg.LLM.Streaming)
+	if cfg.LLM.Streaming {
+		logger.InfoStdout("MAIN", "streaming mode: enabled (Plan C — first LLM call streams; continuations non-stream)")
+	}
+
+	ctx := context.Background()
+	if *fv.chatMessage != "" {
+		return RunChatMode(ctx, loop, logger, *fv.chatMessage, *fv.streamingOverride)
+	}
+
+	// Interactive TUI.
+	ui.New(logger, loop).Run(ctx)
+	return 0
+}
