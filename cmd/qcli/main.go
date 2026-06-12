@@ -120,6 +120,11 @@ func main() {
 		adapter = llm.NewOpenAIAdapter(apiKeyToUse, modelToUse, baseURLToUse, logger)
 
 	case "anthropic":
+		// PR0-safety: Anthropic Messages API uses a different wire format
+		// from OpenAI, and we have not implemented it yet. Previously
+		// this case silently fell back to a mock adapter, which made it
+		// possible to "configure" Anthropic and get fake responses with
+		// no warning. Reject explicitly instead.
 		apiKeyToUse := effectiveAPIKey
 		if apiKeyToUse == "" {
 			apiKeyToUse = cfg.Anthropic.APIKey
@@ -131,17 +136,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error: ANTHROPIC_API_KEY not set")
 			os.Exit(1)
 		}
-		modelToUse := effectiveModel
-		if modelToUse == "" {
-			modelToUse = cfg.Anthropic.Model
-		}
-		if modelToUse == "" {
-			modelToUse = "claude-3-5-sonnet-20241022"
-		}
-		if cfg.Debug {
-			logger.Debug("MAIN", fmt.Sprintf("creating Anthropic adapter: model=%q", modelToUse))
-		}
-		adapter = llm.NewMockAdapter("anthropic-"+modelToUse, logger)
+		fmt.Fprintln(os.Stderr, "error: provider=anthropic is not implemented in this build.")
+		fmt.Fprintln(os.Stderr, "       The Anthropic Messages API has a different wire format")
+		fmt.Fprintln(os.Stderr, "       from OpenAI-compatible providers and requires a dedicated")
+		fmt.Fprintln(os.Stderr, "       adapter (see doc/PLAN.md, future work).")
+		fmt.Fprintln(os.Stderr, "       Workaround: use an OpenAI-compatible proxy (e.g. Anthropic")
+		fmt.Fprintln(os.Stderr, "       on OpenRouter) with provider=openai + base_url=<proxy>.")
+		os.Exit(2)
 
 	case "mock":
 		modelToUse := effectiveModel

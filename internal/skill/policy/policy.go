@@ -142,10 +142,18 @@ func defaultPolicy() *PathPolicy {
 
 // expandPatterns resolves "~" in each pattern against the user's home
 // directory. The returned patterns are absolute.
+//
+// Empty / whitespace-only patterns are dropped: an accidental blank line
+// in a YAML list (e.g. `deny_write: [""]`) used to match every path
+// because filepath.Match("") returns true. We now silently filter those
+// out so they cannot brick the sandbox.
 func expandPatterns(patterns []string) []string {
 	home, _ := os.UserHomeDir()
 	out := make([]string, 0, len(patterns))
 	for _, pat := range patterns {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
 		if home != "" && (pat == "~" || strings.HasPrefix(pat, "~/") || strings.HasPrefix(pat, "~\\")) {
 			pat = filepath.Join(home, pat[1:])
 		}
@@ -159,9 +167,14 @@ func expandPatterns(patterns []string) []string {
 }
 
 // matchAny returns (pattern, true) for the first pattern that matches
-// path, or ("", false) if none.
+// path, or ("", false) if none. Empty patterns are skipped — they are
+// already filtered by expandPatterns, but a caller could still pass
+// unfiltered input; defending here costs nothing.
 func matchAny(patterns []string, path string) (string, bool) {
 	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
 		if matchGlob(pat, path) {
 			return pat, true
 		}
@@ -170,6 +183,13 @@ func matchAny(patterns []string, path string) (string, bool) {
 }
 
 func matchGlob(pattern, path string) bool {
+	// PR0 fix: filepath.Match("", anything) returns true in Go, which
+	// would let a stray empty pattern match every path. Filter here
+	// so the function is safe to call from any caller, not just via
+	// matchAny.
+	if pattern == "" {
+		return false
+	}
 	// filepath.Match doesn't support **; emulate it.
 	if !strings.Contains(pattern, "**") {
 		if matched, err := filepath.Match(pattern, path); err == nil && matched {

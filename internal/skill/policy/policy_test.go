@@ -133,8 +133,9 @@ func TestPolicy_MatchGlob_DoubleStar(t *testing.T) {
 		{"/a/**/b", "/a/x/y/c", false},
 		// ** alone
 		{"**", "anything/at/all", true},
-		// empty
-		{"", "", true},
+		// empty pattern — must not match anything (PR0 fix).
+		{"", "", false},
+		{"", "/anywhere", false},
 	}
 	for _, c := range cases {
 		// Normalize to OS separators so Windows tests don't break on /.
@@ -144,6 +145,48 @@ func TestPolicy_MatchGlob_DoubleStar(t *testing.T) {
 		if got != c.want {
 			t.Errorf("matchGlob(%q, %q) = %v, want %v", pat, p, got, c.want)
 		}
+	}
+}
+
+// TestPolicy_ExpandPatterns_DropsEmpty guards the PR0 fix: a stray
+// `deny_write: [""]` in config.yaml used to match every path. It must
+// now be filtered out.
+func TestPolicy_ExpandPatterns_DropsEmpty(t *testing.T) {
+	expanded := expandPatterns([]string{"", "  ", "/tmp/**", "~/.ssh/**"})
+	for _, p := range expanded {
+		if p == "" {
+			t.Fatalf("expandPatterns kept an empty entry: %v", expanded)
+		}
+	}
+	// Sanity: the real patterns should still be present (after
+	// FromSlash so Windows separators match).
+	has := func(s string) bool {
+		for _, p := range expanded {
+			if p == filepath.FromSlash(s) || p == filepath.Clean(filepath.FromSlash(s)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("/tmp/**") {
+		t.Errorf("expected /tmp/** preserved (got %v)", expanded)
+	}
+	home, _ := os.UserHomeDir()
+	if home != "" && !has(filepath.Join(home, ".ssh", "**")) {
+		t.Errorf("expected ~/.ssh/** expanded to home, got %v", expanded)
+	}
+}
+
+// TestPolicy_EmptyDenyInUserConfig_DoesNotDenyAll — the worst-case
+// scenario we want to prevent: user accidentally writes
+// `deny_write: [""]` in their config, which used to make CanWrite
+// reject everything. With the fix, it falls back to the no-deny case
+// (since the empty pattern is dropped).
+func TestPolicy_EmptyDenyInUserConfig_DoesNotDenyAll(t *testing.T) {
+	p := &PathPolicy{DenyWriteGlobs: []string{""}}
+	abs, _ := filepath.Abs(filepath.Join(os.TempDir(), "qcli-test-empty-deny.txt"))
+	if err := p.CanWrite(abs); err != nil {
+		t.Fatalf("expected empty deny pattern to be a no-op, got %v", err)
 	}
 }
 

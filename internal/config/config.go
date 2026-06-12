@@ -69,8 +69,9 @@ type OpenAIConfig struct {
 }
 
 type AnthropicConfig struct {
-	APIKey string `yaml:"api_key"`
-	Model  string `yaml:"model"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	BaseURL string `yaml:"base_url"` // for Anthropic-compatible proxies (OpenRouter etc.)
 }
 
 // Load reads config.yaml from the given path and merges all sources.
@@ -162,5 +163,9 @@ func envOverrides(cfg *Config) {
 	if v := os.Getenv("ANTHROPIC_MODEL"); v != "" {
 		cfg.Anthropic.Model = v
 		cfg.Model = v
+	}
+	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" {
+		cfg.Anthropic.BaseURL = v
+		cfg.BaseURL = v
 	}
 }
