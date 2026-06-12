@@ -1,0 +1,43 @@
+# qcli 配置文件 (template)
+# --------------------------------------------------------------------------
+# 复制本文件为 config.yaml 并填入真实凭据。
+# 真实的 config.yaml 已被 .gitignore 忽略,不会进入版本库。
+#
+# 配置优先级: CLI flag > 环境变量 > config.yaml
+# --------------------------------------------------------------------------
+
+# App-level settings (provider, debug, log)
+provider: "openai"          # "openai" | "anthropic" | "mock"
+debug: false                # 打印详细调试信息 (含 LLM 请求/响应)
+log_file: "app.log"         # 留空 "" = 仅输出到终端
+log_level: info             # debug | info | warn | error
+log_append: true            # true=追加; false=启动时覆盖
+
+# OpenAI-compatible provider settings
+openai:
+  # 推荐通过环境变量 OPENAI_API_KEY 注入,避免泄露。
+  api_key: ""               # 例: "sk-cp-..."
+  model: "gpt-4o-mini"
+  base_url: "https://api.openai.com/v1"
+
+# Anthropic provider settings
+anthropic:
+  api_key: ""               # 推荐通过 ANTHROPIC_API_KEY 环境变量注入
+  model: "claude-3-5-sonnet-20241022"
+
+# Skill sandbox: 限制文件写操作和 shell cwd。
+# 若省略本节,使用内置默认黑名单 (~/.ssh, ~/.aws, C:\Windows, /etc, ...)。
+# 关闭沙箱请设置 deny_write: []。
+#
+# sandbox:
+#   base_dir: ""            # 空 = 进程当前目录
+#   deny_write: []          # 替换默认黑名单
+#   allow_write: []         # 优先级高于 deny_write 的白名单
+
+# LLM 调用行为 (Plan C: 混合流式)。
+# streaming=true  -> 每轮首次 LLM 调用走 SSE (用户实时看到文本),
+#                    续接调用 (tool result 之后) 仍走非流式。
+# streaming=false -> 全部非流式。
+#
+llm:
+  streaming: true

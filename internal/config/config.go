@@ -1,0 +1,166 @@
+package config
+
+import (
+	"fmt"
+	"os"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds all configuration values.
+// Priority (highest to lowest): CLI flag > env var > config.yaml > hardcoded default.
+type Config struct {
+	// App-level settings
+	Provider   string `yaml:"provider"`    // LLM provider: openai, anthropic, mock
+	Model     string `yaml:"model"`       // model name (provider-specific)
+	BaseURL   string `yaml:"base_url"`    // API base URL for OpenAI-compatible endpoints
+	APIKey    string `yaml:"api_key"`     // API key (provider-specific)
+	Debug     bool   `yaml:"debug"`      // enable debug logging
+	LogFile   string `yaml:"log_file"`   // path to log file (empty = no file logging)
+	LogLevel  string `yaml:"log_level"`   // log level: DEBUG, INFO, RESULT
+	LogAppend bool   `yaml:"log_append"`  // append to log file (true=append, false=overwrite); default true
+
+	// Provider-specific blocks (used as fallback when top-level is empty)
+	OpenAI    OpenAIConfig    `yaml:"openai"`
+	Anthropic AnthropicConfig `yaml:"anthropic"`
+
+	// Sandbox governs file/shell skill write permissions.
+	Sandbox SandboxConfig `yaml:"sandbox"`
+
+	// LLM governs LLM call behavior.
+	LLM LLMConfig `yaml:"llm"`
+}
+
+// LLMConfig is the YAML shape of the optional `llm:` block.
+type LLMConfig struct {
+	// Streaming controls Plan C (hybrid streaming). When true, the first
+	// LLM call per turn uses SSE so the user sees text live; continuation
+	// calls (after a tool result) still use NonStreaming. When false, all
+	// calls go NonStreaming (the v0.5 default).
+	Streaming bool `yaml:"streaming"`
+}
+
+// SandboxConfig is the YAML shape of the optional `sandbox:` block.
+//
+// All fields are optional. If Sandbox is the zero value, the policy
+// package applies its built-in default denylist (sensitive system paths).
+// Set DenyWrite to an empty slice to disable the sandbox entirely.
+type SandboxConfig struct {
+	// BaseDir, if non-empty, is the directory the shell skill is locked
+	// to. File skill paths are also resolved against this. Empty means
+	// "use the process working directory".
+	BaseDir string `yaml:"base_dir"`
+
+	// DenyWrite is a list of glob patterns. The model may not write to
+	// any path matching these. Supports ** for any-depth matching and
+	// ~ for the user's home directory.
+	DenyWrite []string `yaml:"deny_write"`
+
+	// AllowWrite is a list of glob patterns. Any path matching one of
+	// these overrides DenyWrite. Use this to punch a hole in a
+	// sensitive directory.
+	AllowWrite []string `yaml:"allow_write"`
+}
+
+type OpenAIConfig struct {
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	BaseURL string `yaml:"base_url"`
+}
+
+type AnthropicConfig struct {
+	APIKey string `yaml:"api_key"`
+	Model  string `yaml:"model"`
+}
+
+// Load reads config.yaml from the given path and merges all sources.
+// Priority (highest to lowest): CLI flag > env var > config.yaml.
+// Pass pointers to already-parsed flag values; if a flag is set (non-default) it wins.
+// For flags that are at their default value, env vars are checked next,
+// then the config file, then the defaultValue as fallback.
+func Load(path string, defaults *Config) (*Config, error) {
+	cfg := &Config{}
+	if defaults != nil {
+		*cfg = *defaults
+	}
+
+	// 1. Try to load config.yaml
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		if err := yaml.NewDecoder(f).Decode(cfg); err != nil {
+			return nil, fmt.Errorf("parse config.yaml: %w", err)
+		}
+	}
+
+	// 2. Env var overrides (applied on top of config.yaml)
+	envOverrides(cfg)
+
+	// 3. Return; CLI flag overrides are applied by the caller via ApplyFlags
+	return cfg, nil
+}
+
+// ApplyFlags applies CLI flag values on top of the config.
+// Call this after flag.Parse() with the loaded config and flag pointers.
+// A flag value is "set" if it differs from its default; set flags always win.
+func (c *Config) ApplyFlags(provider, model, baseURL, apiKey, logFile *string, debug *bool) {
+	if *provider != "" {
+		c.Provider = *provider
+	}
+	if *model != "" {
+		c.Model = *model
+	}
+	if *baseURL != "" {
+		c.BaseURL = *baseURL
+	}
+	if *apiKey != "" {
+		c.APIKey = *apiKey
+	}
+	if *debug {
+		c.Debug = true
+	}
+	if *logFile != "" {
+		c.LogFile = *logFile
+	}
+}
+
+func envOverrides(cfg *Config) {
+	if v := os.Getenv("PROVIDER"); v != "" {
+		cfg.Provider = v
+	}
+	if v := os.Getenv("MODEL"); v != "" {
+		cfg.Model = v
+	}
+	if v := os.Getenv("BASE_URL"); v != "" {
+		cfg.BaseURL = v
+	}
+	if v := os.Getenv("DEBUG"); v != "" {
+		cfg.Debug = v == "true" || v == "1"
+	}
+	if v := os.Getenv("LOG_FILE"); v != "" {
+		cfg.LogFile = v
+	}
+
+	// OpenAI
+	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
+		cfg.OpenAI.APIKey = v
+		cfg.APIKey = v
+	}
+	if v := os.Getenv("OPENAI_MODEL"); v != "" {
+		cfg.OpenAI.Model = v
+		cfg.Model = v
+	}
+	if v := os.Getenv("OPENAI_BASE_URL"); v != "" {
+		cfg.OpenAI.BaseURL = v
+		cfg.BaseURL = v
+	}
+
+	// Anthropic
+	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" {
+		cfg.Anthropic.APIKey = v
+		cfg.APIKey = v
+	}
+	if v := os.Getenv("ANTHROPIC_MODEL"); v != "" {
+		cfg.Anthropic.Model = v
+		cfg.Model = v
+	}
+}
