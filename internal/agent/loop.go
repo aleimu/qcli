@@ -3,9 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
-	"os"
 	"regexp"
-	"runtime"
 	"strings"
 
 	"github.com/example/qcli/internal/llm"
@@ -34,6 +32,12 @@ type Loop struct {
 	//            continuation calls (after a tool result) always go NonStreaming
 	//            because the model typically returns a short reply and we need
 	//            the full payload atomically to feed the next tool call.
+
+	// systemMessages are the prompt fragments loaded from disk at
+	// startup (see internal/prompt). They are prepended to every
+	// LLM call by buildMessages. If empty (zero value), buildMessages
+	// falls back to BuildSystemPrompt() for backward compatibility.
+	systemMessages []llm.Message
 
 	// MaxHistoryMessages bounds the conversation history size. When the
 	// history grows past this limit, the oldest non-system messages are
@@ -72,6 +76,14 @@ func (l *Loop) SetStreaming(on bool) {
 // display the active mode without poking at private state.
 func (l *Loop) IsStreaming() bool {
 	return l.streaming
+}
+
+// SetSystemMessages installs the prompt fragments loaded from disk.
+// Pass the result of prompt.Loader.Load(). Pass nil to revert to
+// the built-in default (BuildSystemPrompt). Each call replaces the
+// previous bundle; there is no merge.
+func (l *Loop) SetSystemMessages(messages []llm.Message) {
+	l.systemMessages = messages
 }
 
 // hasPriorToolResult reports whether the conversation history already
@@ -385,18 +397,31 @@ func (l *Loop) runStreamingWithHooks(ctx context.Context, schemas []llm.ToolDefi
 }
 
 // buildMessages constructs the message list sent to the LLM.
+//
+// If systemMessages was set via SetSystemMessages, those are
+// prepended (in order). Otherwise we fall back to the single
+// hardcoded BuildSystemPrompt string so a Loop without a prompt
+// loader still works (e.g. unit tests that pre-date the loader).
+//
+// User / assistant / tool messages come from history. System
+// messages are NEVER stored in history — they live in
+// systemMessages, so buildMessages is the only place that
+// composes the full LLM payload.
 func (l *Loop) buildMessages() []llm.Message {
-	systemPrompt := l.BuildSystemPrompt()
+	system := l.systemMessages
+	if len(system) == 0 {
+		// Backward compat: build a one-message system block from
+		// the legacy hardcoded prompt. This keeps the agent
+		// package usable in isolation (tests, library users).
+		system = []llm.Message{{Role: "system", Content: l.BuildSystemPrompt()}}
+	}
 	if len(l.history) == 0 {
-		return []llm.Message{{Role: "system", Content: systemPrompt}}
+		return append([]llm.Message(nil), system...)
 	}
-	if len(l.history) == 1 && l.history[0].Role == "user" {
-		return []llm.Message{
-			{Role: "system", Content: systemPrompt},
-			l.history[0],
-		}
-	}
-	return l.history
+	out := make([]llm.Message, 0, len(system)+len(l.history))
+	out = append(out, system...)
+	out = append(out, l.history...)
+	return out
 }
 
 // truncateHistoryIfNeeded drops the oldest non-system messages when
@@ -424,24 +449,16 @@ func (l *Loop) truncateHistoryIfNeeded() {
 	l.history = l.history[excess:]
 }
 
-// BuildSystemPrompt creates a dynamic system prompt with environment context and skill descriptions.
+// BuildSystemPrompt is the legacy hardcoded fallback. New code should
+// load prompts via internal/prompt and call SetSystemMessages. This
+// function is kept so:
+//   1. The agent package compiles in isolation (no prompt import
+//      cycle).
+//   2. Tests that don't care about prompt content can still spin up
+//      a Loop without going through the loader.
 func (l *Loop) BuildSystemPrompt() string {
 	var sb strings.Builder
 	sb.WriteString("You are a helpful CLI assistant with access to tools.\n\n")
-
-	// Environment context
-	sb.WriteString("## Environment\n")
-	sb.WriteString(fmt.Sprintf("- OS: %s/%s\n", runtime.GOOS, runtime.GOARCH))
-	if cwd, err := os.Getwd(); err == nil {
-		sb.WriteString(fmt.Sprintf("- Current directory: %s\n", cwd))
-	}
-	if user, err := os.UserHomeDir(); err == nil {
-		sb.WriteString(fmt.Sprintf("- Home directory: %s\n", user))
-	}
-	sb.WriteString(fmt.Sprintf("- Go version: %s\n", runtime.Version()))
-	sb.WriteString("\n")
-
-	// Available tools
 	sb.WriteString("## Available Tools\n")
 	skills := skill.List()
 	for _, s := range skills {
@@ -449,7 +466,6 @@ func (l *Loop) BuildSystemPrompt() string {
 	}
 	sb.WriteString("\nWhen using tools, respond with a JSON object matching the tool's input schema.\n")
 	sb.WriteString("Tool results will be provided inline. Do not explain that you are using a tool.\n")
-
 	return sb.String()
 }
 

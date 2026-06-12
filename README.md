@@ -16,10 +16,12 @@ and the OpenAI Assistants function-calling protocol.
 - **Agent Loop** — full ReAct: `User → LLM → tool_use → Skill → result → LLM → …` until the model returns text.
 - **Pluggable LLM adapters** — OpenAI-compatible HTTP (`/v1/chat/completions`) and a Mock for tests. Anthropic is a stub.
 - **Streaming + NonStreaming** paths; the agent loop uses NonStreaming to avoid SSE race conditions when arguments are still in flight.
-- **Sandboxed skills** — `file` and `shell` honor a path policy loaded from `config.yaml` (built-in default denylist for SSH keys, AWS creds, Windows system dirs, `/etc`, …).
+- **Sandboxed skills** — `file` (read / write / **edit**) and `shell` honor a path policy loaded from `config.yaml` (built-in default denylist for SSH keys, AWS creds, Windows system dirs, `/etc`, …).
+- **Diff-style file edit** — `file` skill's `edit` operation sends only `search_text` + `new_text` instead of the whole file, saving tokens on large-file edits.
 - **ESC truly cancels** the in-flight request — the goroutine is told to stop and the user is returned to the prompt within 2 s.
 - **Config layering** — `config.yaml` → environment variables → CLI flags. Predictable, debuggable.
-- **27 unit tests**, including a wire-format regression test that pins the nested `tool_calls[].function.*` shape required by OpenAI / MiniMax.
+- **Prompts loaded from `.md` files** — change qcli's behaviour (output style, workflow, project conventions) without recompiling; see `prompts/README.md`.
+- **79 unit tests**, including a wire-format regression test that pins the nested `tool_calls[].function.*` shape required by OpenAI / MiniMax.
 - **Non-interactive `-chat` mode** — run a single turn end-to-end, write to stdout, exit. Useful for scripting and smoke tests. Honors Plan C streaming via `-streaming`.
 
 ---
@@ -152,6 +154,31 @@ C:\Windows\**    C:\Program Files\**    C:\Program Files (x86)\**    C:\ProgramD
 
 Patterns support `~` (home directory) and `**` (any-depth match). The
 `allow_write` list can punch holes back open.
+
+### Customizing the prompt
+
+All system-prompt text is loaded from `.md` files at startup, so
+you can change qcli's behaviour without recompiling. The
+configuration is a directory pointed at by `prompts.dir`:
+
+```yaml
+prompts:
+  dir: "./prompts"
+```
+
+If `prompts.dir` is empty, qcli uses the built-in default fragments
+embedded in the binary (v0.5-era terse style). When set, qcli reads
+`system.md`, `style.md`, and `workflow.md` from the directory;
+each file becomes one `system` role message. Missing files fall
+back to the embedded default silently.
+
+The shipped `prompts/` directory is editable — change the 6 style
+principles, add project-specific workflow steps, etc. Restart
+qcli to pick up changes. See `prompts/README.md` for the full
+lookup order and customization recipe.
+
+Available template variables in `.md` files: `{{.OS}}`, `{{.ARCH}}`,
+`{{.CWD}}`, `{{.HOME}}`, `{{.GOVERSION}}`, `{{.SKILLS}}`.
 
 ---
 

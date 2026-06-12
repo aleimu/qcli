@@ -115,6 +115,21 @@ anthropic:
 #   allow_write: []         # 可以覆盖 deny_write 的模式
 ```
 
+### 自定义 Prompt
+
+所有 system prompt 文本都在启动时从 `.md` 文件加载，所以你**不用重新编译**就能调整 qcli 行为。配置是一个目录，通过 `prompts.dir` 指定：
+
+```yaml
+prompts:
+  dir: "./prompts"
+```
+
+如果 `prompts.dir` 留空，qcli 使用二进制内嵌的默认 fragment（v0.5 风格的简洁版）。设置后，qcli 从该目录读 `system.md` / `style.md` / `workflow.md`；每个文件作为一条 `system` 角色消息。缺失的文件会**静默**回退到内嵌默认。
+
+`shipped` 的 `prompts/` 目录可以直接编辑 —— 改 6 条风格原则、加入项目特有的 workflow 步骤等。**重启 qcli** 即可生效。详见 `prompts/README.md`。
+
+`.md` 文件可用的模板变量：`{{.OS}}` / `{{.ARCH}}` / `{{.CWD}}` / `{{.HOME}}` / `{{.GOVERSION}}` / `{{.SKILLS}}`。
+
 ### 内置默认黑名单
 
 没有 `sandbox:` 块时，以下模式被禁止写入（读取不受限制）：

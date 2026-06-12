@@ -15,12 +15,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/example/qcli/internal/agent"
 	"github.com/example/qcli/internal/config"
 	"github.com/example/qcli/internal/llm"
 	"github.com/example/qcli/internal/logging"
+	"github.com/example/qcli/internal/prompt"
 	"github.com/example/qcli/internal/skill"
 	"github.com/example/qcli/internal/skill/file"
 	"github.com/example/qcli/internal/skill/policy"
@@ -189,6 +191,58 @@ func registerBuiltInSkills() {
 	skill.Register(file.New())
 }
 
+// loadSystemPrompts reads the prompt fragment files from
+// cfg.Prompts.Dir and substitutes environment variables. Each
+// fragment becomes one llm.Message with role=system. Returns nil
+// (and logs nothing) if the directory is empty — the agent loop
+// will then fall back to its hardcoded BuildSystemPrompt.
+//
+// We also render the registered skill list into the {{SKILLS}}
+// placeholder so the model sees the tools it can call, even
+// though their JSON schemas are sent separately in the tools array.
+func loadSystemPrompts(cfg *config.Config, logger *logging.Logger) []llm.Message {
+	if cfg.Prompts.Dir == "" {
+		// No prompts dir configured — keep v0.5 behavior: the
+		// agent loop uses its hardcoded BuildSystemPrompt. No
+		// log line; this is the default.
+		return nil
+	}
+	cwd, _ := os.Getwd()
+	home, _ := os.UserHomeDir()
+	skills := skill.List()
+	descs := make([]prompt.SkillDesc, 0, len(skills))
+	for _, s := range skills {
+		descs = append(descs, prompt.SkillDesc{Name: s.Name(), Description: s.Description()})
+	}
+	env := prompt.Env{
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		CWD:      cwd,
+		Home:     home,
+		GoVer:    runtime.Version(),
+		SkillsMD: prompt.SkillsToMarkdown(descs),
+	}
+	sys, err := prompt.NewLoader(cfg.Prompts.Dir).Load(env)
+	if err != nil {
+		// Surface but don't fail — the user gets the legacy
+		// hardcoded prompt and a log line.
+		if logger != nil {
+			logger.InfoStdout("MAIN", fmt.Sprintf("prompt load failed (using built-in defaults): %v", err))
+		}
+		return nil
+	}
+	if logger != nil {
+		for f, src := range sys.SourceByFragment {
+			logger.Debug("MAIN", fmt.Sprintf("prompt %s from %s", f, src))
+		}
+	}
+	out := make([]llm.Message, 0, len(sys.Messages))
+	for _, m := range sys.Messages {
+		out = append(out, llm.Message{Role: m.Role, Content: m.Content})
+	}
+	return out
+}
+
 // Run is qcli's top-level entry point. It parses flags, loads config,
 // sets up the logger/adapter/skills/sandbox/loop, then branches to
 // either -chat mode or the interactive TUI. Returns the process exit
@@ -237,6 +291,15 @@ func Run(args []string) int {
 	loop.SetStreaming(cfg.LLM.Streaming)
 	if cfg.LLM.Streaming {
 		logger.InfoStdout("MAIN", "streaming mode: enabled (Plan C — first LLM call streams; continuations non-stream)")
+	}
+	// Load prompt fragments from disk and wire them into the loop.
+	// If cfg.Prompts.Dir is empty, the loop falls back to its
+	// hardcoded BuildSystemPrompt (v0.5 behavior).
+	if sysMsgs := loadSystemPrompts(cfg, logger); len(sysMsgs) > 0 {
+		loop.SetSystemMessages(sysMsgs)
+		if cfg.Prompts.Dir != "" {
+			logger.InfoStdout("MAIN", fmt.Sprintf("prompts loaded: %d fragment(s) from %s", len(sysMsgs), cfg.Prompts.Dir))
+		}
 	}
 
 	ctx := context.Background()

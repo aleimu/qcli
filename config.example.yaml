@@ -41,3 +41,13 @@ anthropic:
 #
 llm:
   streaming: true
+
+# Prompt 片段目录。所有 system prompt 都从 .md 文件读取,
+# 用户可在不重新编译的前提下调整模型行为。
+#   - dir 为空: 使用二进制内嵌的默认 prompt (v0.5 行为)
+#   - dir 指向目录: 该目录下的 system.md / style.md / workflow.md
+#     覆盖默认;缺失的文件回退到默认。
+# 详见 prompts/README.md。
+#
+# prompts:
+#   dir: "./prompts"

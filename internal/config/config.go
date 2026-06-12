@@ -29,6 +29,25 @@ type Config struct {
 
 	// LLM governs LLM call behavior.
 	LLM LLMConfig `yaml:"llm"`
+
+	// Prompts governs where qcli's prompt fragments are loaded from.
+	// See internal/prompt for the lookup order and the bundle of
+	// files (system.md, style.md, workflow.md).
+	Prompts PromptsConfig `yaml:"prompts"`
+}
+
+// PromptsConfig is the YAML shape of the optional `prompts:` block.
+//
+// All fields are optional. If Prompts.Dir is empty, the loader uses
+// the built-in default fragments embedded in the binary (qcli's
+// v0.5-style terse behavior). If Prompts.Dir points at a directory,
+// any .md file present there overrides the default for that fragment;
+// missing files fall back to the embedded default.
+type PromptsConfig struct {
+	// Dir is the directory containing the prompt fragment files
+	// (system.md, style.md, workflow.md). Empty means "use
+	// embedded defaults only" — the v0.5 behavior.
+	Dir string `yaml:"dir"`
 }
 
 // LLMConfig is the YAML shape of the optional `llm:` block.

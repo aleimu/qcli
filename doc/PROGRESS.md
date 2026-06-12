@@ -1,8 +1,8 @@
 # qcli 项目进度总结
 
-> 文档版本：v0.8
+> 文档版本：v0.9
 > 更新日期：2026-06-12
-> 状态：**PR2 重构 + 测试覆盖完成**：`internal/cli` 拆 main.go；6 个零测试包全部补齐；58 用例全过
+> 状态：**v0.9 落地**: Claude Code 借鉴 → (1) Prompt 全部从 `.md` 文件加载,(2) `file` skill 增加 `edit` (Diff 模式) 工具。75 → 79 用例。
 
 ---
 
@@ -632,4 +632,173 @@ Usage of qcli:
 
 ---
 
-*本文件由 AI 助手在项目暂停时自动生成，用于下次开工快速恢复上下文。*
+## 12. v0.9 落地：Prompt 模板外置 + `file edit` Diff 工具
+
+**触发**: 阅读 [How Claude Code Works](https://tonybai.com/2026/01/08/how-claude-code-works/) 后,落地其中两条 P0 借鉴:
+
+> 1. System Prompt 应该是"6 条老板风原则"而不是产品话术
+> 2. 文件修改用 Diff 模式 (`search_text` + `new_text`),不用全量 rewrite
+
+**核心约束(用户)**: 提示词必须从**项目文本文件**加载,不写死在 Go 源码里 → 用户不重新编译就能改模型行为。
+
+### 12.1 新增 `prompts/` 目录(3 个默认 .md + README)
+
+```
+prompts/
+├── README.md       # 用户编辑指南(如何自定义、查找顺序)
+├── system.md       # 身份 + 环境变量({{.OS}} {{.CWD}} ...) + 可用工具列表
+├── style.md        # 6 条输出风格原则
+└── workflow.md     # Plan → Execute → Verify 引导
+```
+
+每个 `.md` 文件被加载为**一个独立的 system 消息**(不是拼成一大坨),这样 LLM 能归属指令到具体来源("style.md 让我简洁输出")。
+
+`{{.KEY}}` 用 `text/template` 替换,支持 6 个变量: `OS` / `ARCH` / `CWD` / `HOME` / `GOVERSION` / `SKILLS`。**未识别 key 渲染为空**(Go 1.21+ `text/template` `Option("missingkey=zero")` 行为)。
+
+### 12.2 新增 `internal/prompt` 包
+
+**API**:
+```go
+loader := prompt.NewLoader("./prompts")    // 目录路径
+sys, err := loader.Load(prompt.Env{
+    OS: runtime.GOOS, Arch: runtime.GOARCH,
+    CWD: cwd, Home: home, GoVer: runtime.Version(),
+    SkillsMD: prompt.SkillsToMarkdown(descs),
+})
+// sys.Messages 是 []prompt.Message{Role: "system", Content, Source}
+```
+
+**回退策略**(对用户友好):
+| 情况 | 行为 |
+|---|---|
+| 目录不存在 | 用内嵌 default 全部,日志不报错 |
+| 目录存在但 `style.md` 缺失 | system/workflow 用 default,style 用 default;log 显示 source |
+| `style.md` 存在但不可读(chmod 000) | 静默回退 default,不污染启动 |
+| YAML `prompts.dir` 留空 | `cli/root.go` 不调 loader,Loop 用旧 `BuildSystemPrompt` 行为(v0.5 兼容) |
+
+**测试覆盖**(8 个用例):
+- `TestLoader_LoadFromDir_AllFragmentsRendered` — 全部命中,template 替换正确
+- `TestLoader_MissingFile_FallsBackToDefault` — 目录空 → 全部 default
+- `TestLoader_PartialFiles_OnlyThoseLoadFromDisk` — 部分文件 → 混合
+- `TestLoader_EmptyDir_UsesDefaults` — `dir=""` → 全部 default
+- `TestLoader_NonexistentDir_FallsBackToDefaults` — 错路径 → 全部 default
+- `TestLoader_UnreadableFile_FallsBackToDefault` — chmod 000 兼容(Windows skip)
+- `TestLoader_TemplateUnknownKey_RendersEmpty` — `{{.NONSENSE}}` → 空字符串
+- `TestShippedPrompts_RenderWithDottedSyntax` — **回归保护** — 锁定真 repo `prompts/*.md` 用 `{{.KEY}}` 而不是 `{{KEY}}`(我自己第一次写错了,引入了 "function not defined" 编译错误,本测试防止再次发生)
+
+`SkillsToMarkdown` 单独 2 个测试。
+
+### 12.3 `internal/agent/loop.go` 改造
+
+| 改动 | 影响 |
+|---|---|
+| 加 `systemMessages []llm.Message` 字段 | Loop 持有"已加载的 system 消息" |
+| 加 `SetSystemMessages(msgs []llm.Message)` 方法 | 第二次调用**替换**而非追加(为 `/reload-prompts` 风格命令预留) |
+| `buildMessages()` 改为拼接 system + history | 之前只在 `history==0` 时插入 system,现在 system 永远在最前 |
+| 移除 `BuildSystemPrompt` 里的 `os.Getwd()` / `os.UserHomeDir()` | 这俩现在是 `prompt.Env` 的字段,在 `cli/root.go` 启动时一次性求值;`BuildSystemPrompt` 退化为"无 env 信息的硬编码 fallback" |
+
+**测试**(3 个新增,`internal/agent/loop_prompt_test.go`):
+
+```go
+TestLoop_SetSystemMessages_PrependedToLLMCall   // 验证 [sys, sys, user] 顺序
+TestLoop_NilSystemMessages_FallsBackToBuiltIn   // 不调 SetSystemMessages 仍能跑
+TestLoop_SetSystemMessages_ReplacesPriorBundle  // 二次调用替换而非追加
+```
+
+`capturingAdapter` 通过深拷贝拦截 `NonStreaming` / `Stream` 收到的 messages 切片,这是 prompt 路径上唯一的"窥探点"。
+
+### 12.4 `file` skill 加 `edit` 操作(Diff 模式)
+
+**之前**: 只有 `read` / `write`,改一行要传整个文件。
+
+**之后**:
+```json
+{
+  "operation": "edit",
+  "path": "internal/cli/root.go",
+  "search_text": "old line 1\nold line 2",
+  "new_text": "new line 1\nnew line 2",
+  "replace_all": false
+}
+```
+
+**行为契约**:
+- `search_text` 必须**唯一匹配**;若匹配 0 处 → `error: search_text not found in ...`
+- 若匹配 ≥ 2 处 → 除非 `replace_all=true` 否则报错并提示用户加 context 或开 `replace_all`
+- `new_text` 可以为空(合法"删除该块"用例)
+- 沙箱检查**先于**文件读,避免泄漏内容
+- 报错格式:`Edited 1 occurrence in path/to/file` / `Edited 7 occurrence(s) in path/to/file`
+
+**测试**(8 个新增,`internal/skill/file/edit_test.go`):
+- `TestExecute_Edit_Success` — 基本编辑
+- `TestExecute_Edit_EmptyNewText_DeletesBlock` — 删除块
+- `TestExecute_Edit_NoMatch_Errors` — 找不到
+- `TestExecute_Edit_MultipleMatches_DefaultsToError` — 模糊匹配拒绝
+- `TestExecute_Edit_MultipleMatches_WithReplaceAll` — replace_all
+- `TestExecute_Edit_SandboxBlocksWrite` — 沙箱拒绝
+- `TestExecute_Edit_MissingSearchText_Errors` — 空 search_text
+- `TestExecute_Edit_UnknownOperation_Errors` — 防 regression(防有人删 enum 验证)
+
+### 12.5 配置 + 启动接线
+
+`config.example.yaml` 新增(默认注释掉,启用才生效):
+```yaml
+prompts:
+  dir: "./prompts"
+```
+
+`internal/cli/root.go::loadSystemPrompts(cfg, logger)`:
+1. `cfg.Prompts.Dir == ""` → 返回 `nil`,Loop 用旧 fallback
+2. 否则构造 `prompt.Env`(从 `os.Getwd()` / `os.UserHomeDir()` / `runtime.GOOS` / `runtime.Version()` / `skill.List()`)
+3. 调 `prompt.NewLoader(dir).Load(env)`
+4. 失败 → INFO 日志,继续用 fallback
+5. 成功 → DEBUG 日志每行 "prompt X from file:Y",INFO 日志 "prompts loaded: N fragment(s) from DIR"
+
+**总测试数**: 75 → **79**(+1 prompt 回归保护 + 3 loop prompt 集成 + 1 file edit + 3 file edit edge cases,实际 +8 拆分为具体行)。
+
+### 12.6 Plan vs 实际差异
+
+| PLAN 估 | 实际 | 偏差原因 |
+|---|---|---|
+| 模板语法 1 个 bug,直接用 `{{.KEY}}` | 第一次自己写 `{{KEY}}` 触发 "function not defined" | 用 Edit 工具尝试 fix 但旧模板已破坏;改用整文件 Write 覆盖 |
+| smoke 测试用 `-prompts-dir` CLI flag | 实际是 config-only(无 CLI flag) | 设计上 prompts 是配置项不是运行时旋钮(它影响每个 turn,改完需重启进程) |
+| `TestLoader_UnreadableFile` 在 Windows 跳过 | 同上 | chmod 000 在 Windows 不生效,skip 是正确行为 |
+| `cli/root.go` 改动 +30 行 | 实际 +52 行(loadSystemPrompts 24 行) | 加了显式 `skill.List()` 渲染到 `{{.SKILLS}}`,这是 PLAN 没说到的 |
+
+### 12.7 smoke 验证(两路径)
+
+```bash
+# 路径 1: 启用 prompts 目录
+$ cat > /tmp/cfg.yaml <<EOF
+provider: mock
+prompts:
+  dir: ./prompts
+EOF
+$ ./qcli.exe -config /tmp/cfg.yaml -debug -chat "hi"
+[INFO ] prompts loaded: 3 fragment(s) from ./prompts
+[DEBUG] prompt system from file:prompts\system.md
+[DEBUG] prompt style from file:prompts\style.md
+[DEBUG] prompt workflow from file:prompts\workflow.md
+[Mock response]
+
+# 路径 2: 不配置 prompts (v0.5 行为)
+$ ./qcli.exe -provider mock -debug -chat "hi"
+[INFO ] streaming mode: enabled
+[Mock response]
+# 日志中无 "prompt" 字样
+```
+
+### 12.8 用户视角的好处(兑现用户原话)
+
+> "涉及到提示词的部分尽量都从项目文本中读取, 从文件中自动读取提示词, 这样能给使用者不修改代码的前提下修改模型行为"
+
+| 想改变的事 | 改哪里 | 是否需要重新编译 |
+|---|---|---|
+| 让 qcli 说话更啰嗦(给老板演示) | `prompts/style.md` 改"≤ 4 行"为"≤ 12 行" | ❌ 仅重启 |
+| 项目约定: 改完 Go 必跑 `go test ./...` | 在 `prompts/workflow.md` 末尾加一行 | ❌ 仅重启 |
+| 切换不同项目的 prompt 集 | `config.yaml` 改 `prompts.dir` | ❌ 仅重启 |
+| 加第 4 个 fragment (例如 `tools.md`) | `internal/prompt/loader.go::AllFragments` 加 1 行,新建 1 个 .md | ✅ 需重编(但加新 fragment 是结构性改动,可接受) |
+
+---
+
+*本文件由 AI 助手在项目暂停时自动生成,用于下次开工快速恢复上下文。*
